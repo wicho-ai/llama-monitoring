@@ -1,0 +1,7 @@
+node_modules
+dist
+*.log
+.DS_Store
+# Large llama.cpp logs used to run the server locally; not source.
+# The test uses the small committed fixture in test/fixtures/ instead.
+tmp/

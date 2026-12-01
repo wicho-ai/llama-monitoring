@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>llama-monitoring</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <h1>llama-monitoring</h1>
+      <div class="filepick">
+        <label for="file-select">log file</label>
+        <select id="file-select"></select>
+      </div>
+    </header>
+
+    <div class="layout">
+      <nav class="sidebar">
+        <button class="nav-item active" data-page="performance">Performance</button>
+        <button class="nav-item" data-page="logs">Logs</button>
+      </nav>
+
+      <main id="app">
+        <!-- Performance page -->
+        <div class="page" id="page-performance">
+          <section class="card status" id="status-card">
+            <div class="stat">
+              <div class="stat-label">uptime</div>
+              <div class="stat-value" id="st-uptime">—</div>
+              <div class="stat-sub">since instance start</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">models</div>
+              <div class="stat-value" id="st-models">—</div>
+              <div class="stat-sub">in this file</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">gpus</div>
+              <div class="stat-value" id="st-gpus">—</div>
+              <div class="stat-sub">from memory breakdown</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">gen</div>
+              <div class="stat-value"><span id="st-gen">—</span> <small>t/s</small></div>
+              <div class="stat-sub">last timing line</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">prompt</div>
+              <div class="stat-value"><span id="st-prompt">—</span> <small>t/s</small></div>
+              <div class="stat-sub">last timing line</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">draft acc</div>
+              <div class="stat-value" id="st-draft">—</div>
+              <div class="stat-sub">last timing line</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">cache hit</div>
+              <div class="stat-value" id="st-cache-hit">—</div>
+              <div class="stat-sub">restored / total</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">mem used</div>
+              <div class="stat-value" id="st-mem">—</div>
+              <div class="stat-sub">across devices</div>
+            </div>
+          </section>
+
+          <section class="card half">
+            <h2>performance <span class="meta" id="perf-meta">—</span></h2>
+            <div class="chart" id="perf-chart"></div>
+          </section>
+
+          <section class="card half">
+            <h2>context cache <span class="meta" id="cache-meta">—</span></h2>
+            <div class="chart" id="cache-chart"></div>
+          </section>
+
+          <section class="card half">
+            <h2>requests <span class="meta" id="requests-meta">—</span></h2>
+            <div class="chart" id="requests-chart"></div>
+          </section>
+
+          <section class="card half">
+            <h2>prompt cache <span class="meta" id="requests-cache-meta">—</span></h2>
+            <div class="chart" id="requests-cache-chart"></div>
+          </section>
+
+          <section class="card memory">
+            <h2>memory <span class="meta" id="mem-meta">—</span></h2>
+            <table class="mem">
+              <thead>
+                <tr>
+                  <th>device</th>
+                  <th>description</th>
+                  <th class="num">model</th>
+                  <th class="num">context</th>
+                  <th class="num">compute</th>
+                  <th class="num">unaccounted</th>
+                </tr>
+              </thead>
+              <tbody id="mem-body"></tbody>
+            </table>
+          </section>
+        </div>
+
+        <!-- Logs page -->
+        <div class="page" id="page-logs" hidden>
+          <section class="card">
+            <h2>
+              errors &amp; warnings
+              <span class="filters">
+                <button id="f-all" class="filter active">all</button>
+                <button id="f-oom" class="filter">oom</button>
+                <button id="f-http" class="filter">http</button>
+                <button id="f-cancelled" class="filter">cancelled</button>
+                <button id="f-security" class="filter">security</button>
+              </span>
+            </h2>
+            <div id="issue-list" class="issues"></div>
+          </section>
+        </div>
+      </main>
+    </div>
+    <script type="module" src="/main.ts"></script>
+  </body>
+</html>

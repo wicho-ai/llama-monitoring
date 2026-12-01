@@ -1,0 +1,734 @@
+// llama-monitoring dashboard.
+//
+// Talks to the log server through the small API shape:
+//   GET /api/files            -> pick a file
+//   GET /api/file?offset=&limit=  -> page through the file (no polling)
+//   GET /api/stream?name=     -> SSE, pushes appended lines live
+//
+// Every line goes through parse() from ../shared/parser.ts; the panels below
+// are pure functions of the resulting event list, so a live line and a paged
+// line are indistinguishable to the UI.
+
+import uPlot from "uplot";
+import "uplot/dist/uPlot.min.css";
+import { parse, type LogEvent, type MemoryBreakdown } from "../shared/parser.js";
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+type FileEntry = { name: string; size: number; mtime: number };
+type RawLine = { type?: string; time?: number; level?: string; msg?: string; data?: unknown };
+
+const state = {
+  files: [] as FileEntry[],
+  file: null as string | null,
+  events: [] as LogEvent[],
+  lastStreamLine: 0,
+  loading: false,
+  done: false,
+};
+
+let loadToken = 0; // guards against a slow load racing a newer one
+let dirty = false;
+let stream: EventSource | null = null;
+
+// ---------------------------------------------------------------------------
+// API
+// ---------------------------------------------------------------------------
+
+async function apiFiles(): Promise<FileEntry[]> {
+  const res = await fetch("/api/files");
+  if (!res.ok) throw new Error(`GET /api/files -> ${res.status}`);
+  return res.json();
+}
+
+async function apiChunk(name: string, offset: number, limit: number): Promise<{ offset: number; lines: RawLine[] }> {
+  const res = await fetch(`/api/file?name=${encodeURIComponent(name)}&offset=${offset}&limit=${limit}`);
+  if (!res.ok) throw new Error(`GET /api/file -> ${res.status}`);
+  return res.json();
+}
+
+function openStream(name: string) {
+  closeStream();
+  const es = new EventSource(`/api/stream?name=${encodeURIComponent(name)}`);
+  es.addEventListener("line", (e) => {
+    try {
+      const payload = JSON.parse((e as MessageEvent).data) as { line: number } & RawLine;
+      if (payload.line <= state.lastStreamLine) return;
+      state.lastStreamLine = payload.line;
+      const ev = parse(JSON.stringify(payload));
+      if (ev) state.events.push(ev);
+      markDirty();
+    } catch {
+      // malformed event: skip
+    }
+  });
+  es.onerror = () => {
+    // EventSource retries on its own; nothing to do.
+  };
+  stream = es;
+}
+
+function closeStream() {
+  if (stream) {
+    stream.close();
+    stream = null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Load a file: page through to the end, then attach the stream.
+// ---------------------------------------------------------------------------
+
+const PAGE = 5000;
+
+async function loadFile(name: string) {
+  const token = ++loadToken;
+  closeStream();
+  state.file = name;
+  state.events = [];
+  state.lastStreamLine = 0;
+  state.loading = true;
+  state.done = false;
+  markDirty();
+
+  try {
+    let offset = 0;
+    for (;;) {
+      if (token !== loadToken) return;
+      const chunk = await apiChunk(name, offset, PAGE);
+      if (token !== loadToken) return;
+      for (const line of chunk.lines) {
+        const ev = parse(JSON.stringify(line));
+        if (ev) state.events.push(ev);
+      }
+      offset = chunk.offset;
+      if (chunk.lines.length < PAGE) {
+        state.done = true;
+        break;
+      }
+      markDirty(); // progress
+    }
+    openStream(name);
+  } catch (err) {
+    console.error(err);
+  } finally {
+    if (token === loadToken) {
+      state.loading = false;
+      markDirty();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Derived data
+// ---------------------------------------------------------------------------
+
+function fmtBytes(n: number): string {
+  if (n >= 1 << 30) return (n / (1 << 30)).toFixed(1) + " GiB";
+  if (n >= 1 << 20) return (n / (1 << 20)).toFixed(1) + " MiB";
+  if (n >= 1 << 10) return (n / (1 << 10)).toFixed(0) + " KiB";
+  return n + " B";
+}
+
+function fmtUptime(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m ${sec}s`;
+  if (m > 0) return `${m}m ${sec}s`;
+  return `${sec}s`;
+}
+
+function fmtClock(ms: number): string {
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(h)}:${p(m)}:${p(sec)}`;
+}
+
+function fmtNum(n: number): string {
+  return n.toLocaleString("en-US");
+}
+
+
+
+/**
+ * Bin timing events into at most ~600 buckets and return uPlot aligned data:
+ * [times[], genTps[], promptTps[]] where each series has the same length as
+ * times. Missing values are null so the line has gaps rather than fake zeros.
+ */
+function perfSeries(): { data: (number | null)[][]; points: number } {
+  const tps = state.events.filter(
+    (e): e is Extract<LogEvent, { kind: "timing" }> => e.kind === "timing" && (e.genTps != null || e.promptTps != null)
+  );
+  if (tps.length === 0) return { data: [[0], [null], [null]], points: 0 };
+
+  const t0 = tps[0].time;
+  const t1 = tps[tps.length - 1].time;
+  const span = Math.max(1, t1 - t0);
+  const N = Math.min(600, tps.length);
+  const binW = span / N;
+
+  const times: number[] = [];
+  const gen: (number | null)[] = [];
+  const prompt: (number | null)[] = [];
+
+  for (let b = 0; b < N; b++) {
+    const lo = t0 + b * binW;
+    const hi = t0 + (b + 1) * binW;
+    let gSum = 0, gN = 0, pSum = 0, pN = 0;
+    for (const ev of tps) {
+      if (ev.time < lo) continue;
+      if (ev.time >= hi) break;
+      if (ev.genTps != null) { gSum += ev.genTps; gN++; }
+      if (ev.promptTps != null) { pSum += ev.promptTps; pN++; }
+    }
+    times.push((lo + hi) / 2 / 1000);
+    gen.push(gN ? gSum / gN : null);
+    prompt.push(pN ? pSum / pN : null);
+  }
+  return { data: [times, gen, prompt], points: N };
+}
+
+/**
+ * uPlot aligned data for the cache chart: cumulative created and restored
+ * checkpoints over time, binned to at most ~600 points.
+ */
+function cacheSeries(): { data: (number | null)[][]; created: number; restored: number } {
+  const cps = state.events.filter((e) => e.kind === "checkpoint");
+  if (cps.length === 0) return { data: [[0], [null], [null]], created: 0, restored: 0 };
+
+  const t0 = cps[0].time;
+  const t1 = cps[cps.length - 1].time;
+  const span = Math.max(1, t1 - t0);
+  const N = Math.min(600, cps.length);
+  const binW = span / N;
+
+  const times: number[] = [];
+  const created: (number | null)[] = [];
+  const restored: (number | null)[] = [];
+  let c = 0, r = 0;
+
+  for (let b = 0; b < N; b++) {
+    const lo = t0 + b * binW;
+    const hi = t0 + (b + 1) * binW;
+    for (const ev of cps) {
+      if (ev.time < lo) continue;
+      if (ev.time >= hi) break;
+      if (ev.action === "created") c++;
+      else r++;
+    }
+    times.push((lo + hi) / 2 / 1000);
+    created.push(c);
+    restored.push(r);
+  }
+  return { data: [times, created, restored], created: c, restored: r };
+}
+
+/**
+ * uPlot aligned data for the requests chart: cumulative request count (left
+ * axis) and average prompt tokens per request (right axis) over time, binned
+ * to at most ~600 points. Also returns every prompt size seen, for the median.
+ */
+function requestSeries(): { data: (number | null)[][]; total: number; promptTokens: number[] } {
+  const reqs = state.events.filter(
+    (e): e is Extract<LogEvent, { kind: "request" }> => e.kind === "request"
+  );
+  if (reqs.length === 0) return { data: [[0], [null], [null]], total: 0, promptTokens: [] };
+
+  const t0 = reqs[0].time;
+  const t1 = reqs[reqs.length - 1].time;
+  const span = Math.max(1, t1 - t0);
+  const N = Math.min(600, reqs.length);
+  const binW = span / N;
+
+  const times: number[] = [];
+  const count: (number | null)[] = [];
+  const tokens: (number | null)[] = [];
+  let c = 0;
+
+  for (let b = 0; b < N; b++) {
+    const lo = t0 + b * binW;
+    const hi = t0 + (b + 1) * binW;
+    const lastBin = b === N - 1;
+    let tokSum = 0, tokN = 0;
+    for (const ev of reqs) {
+      if (ev.time < lo) continue;
+      // The last bin is inclusive of its right edge: the newest request sits
+      // exactly at t1 (the right edge) and [lo, hi) would drop it.
+      if (lastBin ? ev.time > hi : ev.time >= hi) break;
+      c++;
+      if (ev.promptTokens != null) { tokSum += ev.promptTokens; tokN++; }
+    }
+    times.push((lo + hi) / 2 / 1000);
+    count.push(c);
+    tokens.push(tokN ? tokSum / tokN : null);
+  }
+  return {
+    data: [times, count, tokens],
+    total: c,
+    promptTokens: reqs.map((r) => r.promptTokens).filter((t): t is number => t != null),
+  };
+}
+
+/**
+ * uPlot aligned data for the prompt cache chart: MiB used over time (step
+ * line: the last reported value in each bin), binned to at most ~600 points.
+ * Also returns the latest value, the peak and the limit from the state lines.
+ */
+function cacheStateSeries(): { data: (number | null)[][]; now?: number; peak?: number; limit?: number } {
+  const cs = state.events.filter(
+    (e): e is Extract<LogEvent, { kind: "cacheState" }> => e.kind === "cacheState"
+  );
+  if (cs.length === 0) return { data: [[0], [null]] };
+
+  let now: number | undefined;
+  let peak: number | undefined;
+  let limit: number | undefined;
+  for (const ev of cs) {
+    now = ev.usedMib;
+    if (peak == null || ev.usedMib > peak) peak = ev.usedMib;
+    if (ev.limitMib != null) limit = ev.limitMib;
+  }
+
+  const t0 = cs[0].time;
+  const t1 = cs[cs.length - 1].time;
+  const span = Math.max(1, t1 - t0);
+  const N = Math.min(600, cs.length);
+  const binW = span / N;
+
+  const times: number[] = [];
+  const used: (number | null)[] = [];
+  for (let b = 0; b < N; b++) {
+    const lo = t0 + b * binW;
+    const hi = t0 + (b + 1) * binW;
+    let last: number | null = null;
+    for (const ev of cs) {
+      if (ev.time < lo) continue;
+      if (ev.time >= hi) break;
+      last = ev.usedMib;
+    }
+    times.push((lo + hi) / 2 / 1000);
+    used.push(last);
+  }
+  return { data: [times, used], now, peak, limit };
+}
+
+function median(nums: number[]): number | undefined {
+  if (nums.length === 0) return undefined;
+  const s = [...nums].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+function lastMemory(): MemoryBreakdown | undefined {
+  for (let i = state.events.length - 1; i >= 0; i--) {
+    const ev = state.events[i];
+    if (ev.kind === "memory") return ev.breakdown;
+  }
+  return undefined;
+}
+
+type Issue = { ev: LogEvent & { kind: "error" | "warning" }; time: number; level: "error" | "warning"; category: string; message: string };
+
+function issues(): Issue[] {
+  const out: Issue[] = [];
+  for (const ev of state.events) {
+    if (ev.kind !== "error" && ev.kind !== "warning") continue;
+    out.push({ ev, time: ev.time, level: ev.kind, category: ev.category, message: ev.message });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Charts
+// ---------------------------------------------------------------------------
+
+function timeFmt(sec: number): string {
+  const s = Math.floor(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${p(m)}` : `${p(m)}:${p(s % 60)}`;
+}
+
+/** uPlot AlignedData: each series is a Float64Array of the same length as times. */
+function aligned(series: (number | null)[][]): Float64Array[] {
+  return series.map((s) => Float64Array.from(s, (v) => (v == null ? NaN : v)));
+}
+
+function measureChart(el: HTMLElement): { width: number; height: number } {
+  return {
+    width: Math.max(120, el.clientWidth - 4),
+    height: Math.max(160, el.clientHeight - 10),
+  };
+}
+
+type SeriesDef = {
+  label: string;
+  stroke?: string;
+  width?: number;
+  fill?: string;
+  points?: { size?: number };
+  scale?: "left" | "right";
+};
+
+type ChartOptions = {
+  scales?: uPlot.Options["scales"];
+  leftStroke?: string;
+  rightStroke?: string;
+};
+
+/** Shared uPlot config: time axis, left axis, optional right axis, legend, cursor. */
+function makeChart(el: HTMLElement, series: SeriesDef[], opts: ChartOptions = {}): ChartItem {
+  const { width, height } = measureChart(el);
+  const axes: uPlot.Options["axes"] = [
+    {
+      space: 60,
+      values: (self, splits) => splits.map((v) => timeFmt(v)),
+      grid: { stroke: "#232a3d", width: 1 },
+      ticks: { stroke: "#232a3d" },
+      font: "11px ui-monospace, monospace",
+      stroke: "#8b93a7",
+    },
+    {
+      space: 44,
+      grid: { stroke: "#232a3d", width: 1 },
+      ticks: { stroke: "#232a3d" },
+      font: "11px ui-monospace, monospace",
+      stroke: opts.leftStroke ?? "#8b93a7",
+    },
+  ];
+  if (opts.rightStroke) {
+    axes.push({
+      // 56 instead of 44: uPlot reserves exactly the widest label's width,
+      // but not the gap between the axis line and the label, so wide
+      // values overflow the card edge and get clipped.
+      space: 56,
+      scale: "right",
+      side: 3,
+      grid: { show: false },
+      ticks: { stroke: "#232a3d" },
+      font: "11px ui-monospace, monospace",
+      stroke: opts.rightStroke,
+    });
+  }
+  return {
+    chart: new uPlot(
+      {
+        width,
+        height,
+        series,
+        scales: opts.scales,
+        axes,
+        legend: { show: true },
+        cursor: { drag: { x: true, y: false } },
+      },
+      aligned([[0], ...series.map(() => [null])]),
+      el
+    ),
+    el,
+  };
+}
+
+/** Resize every chart to its container's current size. */
+function resizeCharts() {
+  for (const { chart, el } of charts) chart.setSize(measureChart(el));
+}
+
+type ChartItem = { chart: uPlot; el: HTMLElement };
+let charts: ChartItem[] = [];
+
+/** Right scale pinned to zero: the range is [0, max*1.1]. */
+const rightScaleFromZero = {
+  auto: true,
+  range: (self: uPlot, min: number, max: number): [number, number] => [0, (max - min) * 1.1 + min],
+};
+
+function makeCharts() {
+  charts = [
+    makeChart(
+      $("perf-chart"),
+      [
+        { label: "t" },
+        { label: "gen t/s", stroke: "#5eead4", width: 1.5, fill: "rgba(94,234,212,0.08)", points: { size: 0 }, scale: "left" },
+        { label: "prompt t/s", stroke: "#818cf8", width: 1.5, points: { size: 0 }, scale: "right" },
+      ],
+      { scales: { left: { auto: true }, right: rightScaleFromZero }, leftStroke: "#5eead4", rightStroke: "#818cf8" }
+    ),
+    makeChart(
+      $("cache-chart"),
+      [
+        { label: "t" },
+        { label: "created", stroke: "#5eead4", width: 1.5, points: { size: 0 } },
+        { label: "restored", stroke: "#f59e0b", width: 1.5, points: { size: 0 } },
+      ]
+    ),
+    makeChart(
+      $("requests-chart"),
+      [
+        { label: "t" },
+        { label: "requests", stroke: "#5eead4", width: 1.5, points: { size: 0 }, scale: "left" },
+        { label: "prompt tokens (avg)", stroke: "#818cf8", width: 1.5, points: { size: 0 }, scale: "right" },
+      ],
+      { scales: { left: { auto: true }, right: rightScaleFromZero }, leftStroke: "#5eead4", rightStroke: "#818cf8" }
+    ),
+    makeChart(
+      $("requests-cache-chart"),
+      [
+        { label: "t" },
+        { label: "MiB used", stroke: "#f59e0b", width: 1.5, points: { size: 0 } },
+      ],
+      { leftStroke: "#f59e0b" }
+    ),
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+const $ = (id: string) => document.getElementById(id) as HTMLElement;
+
+let errorFilter: "all" | "oom" | "http" | "cancelled" | "security" = "all";
+
+function renderStatus() {
+  let uptimeMs = 0;
+  const models = new Set<string>();
+  const gpus = new Map<string, number>();
+  let genTps: number | undefined;
+  let promptTps: number | undefined;
+  let draft: number | undefined;
+  let cacheCreated = 0;
+  let cacheRestored = 0;
+  let lastBreakdown: MemoryBreakdown | undefined;
+
+  for (const ev of state.events) {
+    if (ev.time > uptimeMs) uptimeMs = ev.time;
+    switch (ev.kind) {
+      case "model":
+        if (ev.name) models.add(ev.name);
+        break;
+      case "memory":
+        // Only the latest breakdown matters (one per model load).
+        lastBreakdown = ev.breakdown;
+        break;
+      case "timing":
+        if (ev.genTps != null) genTps = ev.genTps;
+        if (ev.promptTps != null) promptTps = ev.promptTps;
+        if (ev.draftAcceptance != null) draft = ev.draftAcceptance;
+        break;
+      case "checkpoint":
+        if (ev.action === "created") cacheCreated++;
+        else cacheRestored++;
+        break;
+      default:
+        break;
+    }
+  }
+
+  const cacheTotal = cacheCreated + cacheRestored;
+  const cacheHitRate = cacheTotal > 0 ? (cacheRestored / cacheTotal) * 100 : 0;
+
+  // GPUS and mem used come from the latest breakdown only.
+  let memUsed = 0;
+  for (const row of lastBreakdown?.rows ?? []) {
+    if (row.kind === "device") {
+      const name = row.description ?? row.name;
+      gpus.set(name, (gpus.get(name) ?? 0) + 1);
+    }
+    // self = model + context + compute + anything else the device holds.
+    memUsed += row.self;
+  }
+
+  $("st-uptime").textContent = state.file ? fmtUptime(uptimeMs) : "—";
+  $("st-models").textContent = models.size ? `${models.size} — ${[...models].join(", ")}` : "—";
+  $("st-gpus").textContent = gpus.size
+    ? [...gpus].map(([name, count]) => (count > 1 ? `${count} × ${name}` : name)).join(" · ")
+    : "—";
+  $("st-gen").textContent = genTps != null ? genTps.toFixed(1) : "—";
+  $("st-prompt").textContent = promptTps != null ? promptTps.toFixed(0) : "—";
+  $("st-draft").textContent = draft != null ? (draft * 100).toFixed(1) + "%" : "—";
+  $("st-cache-hit").textContent = cacheTotal > 0 ? cacheHitRate.toFixed(1) + "%" : "—";
+  $("st-mem").textContent = memUsed > 0 ? fmtBytes(memUsed * 1024 * 1024) : "—";
+}
+
+function render() {
+  dirty = false;
+
+  // Status card (performance page).
+  renderStatus();
+
+  // Performance chart.
+  const perf = perfSeries();
+  if (charts[0]) charts[0].chart.setData(aligned(perf.data));
+  $("perf-meta").textContent = state.file == null ? "— no file loaded —" : `${fmtNum(perf.points)} points`;
+
+  // Cache chart.
+  const cache = cacheSeries();
+  if (charts[1]) charts[1].chart.setData(aligned(cache.data));
+  const hitRate = cache.created + cache.restored > 0 ? (cache.restored / (cache.created + cache.restored)) * 100 : 0;
+  $("cache-meta").textContent =
+    state.file == null
+      ? "— no file loaded —"
+      : `${fmtNum(cache.created)} created · ${fmtNum(cache.restored)} restored · hit rate ${hitRate.toFixed(1)}%`;
+
+  // Requests chart + meta.
+  const reqs = requestSeries();
+  if (charts[2]) charts[2].chart.setData(aligned(reqs.data));
+  const lcp = state.events.filter((e) => e.kind === "slotSelect" && e.by === "lcp").length;
+  const lru = state.events.filter((e) => e.kind === "slotSelect" && e.by === "lru").length;
+  const reuseTotal = lcp + lru;
+  const med = median(reqs.promptTokens);
+  $("requests-meta").textContent =
+    state.file == null
+      ? "— no file loaded —"
+      : `${fmtNum(reqs.total)} requests · median prompt ${med != null ? fmtNum(Math.round(med)) : "—"} tok` +
+        (reuseTotal > 0 ? ` · prefix reuse ${((lcp / reuseTotal) * 100).toFixed(1)}%` : "");
+
+  // Prompt cache chart + meta.
+  const cs = cacheStateSeries();
+  if (charts[3]) charts[3].chart.setData(aligned(cs.data));
+  $("requests-cache-meta").textContent =
+    state.file == null
+      ? "— no file loaded —"
+      : cs.now != null
+        ? `now ${fmtNum(Math.round(cs.now))} MiB · peak ${cs.peak != null ? fmtNum(Math.round(cs.peak)) : "—"} MiB` +
+          (cs.limit != null ? ` · limit ${fmtNum(Math.round(cs.limit))} MiB` : "")
+        : "no cache state lines in this file";
+
+  // Memory table.
+  const mem = lastMemory();
+  const memBody = $("mem-body") as HTMLTableSectionElement;
+  if (!mem) {
+    memBody.innerHTML = `<tr><td colspan="6" class="empty">no fit_memory_breakdown in this file yet</td></tr>`;
+  } else {
+    memBody.innerHTML = mem.rows
+      .map(
+        (r) => `<tr>
+          <td>${r.kind === "device" ? r.name : r.name}</td>
+          <td>${r.description ?? "—"}</td>
+          <td class="num">${r.model.toLocaleString("en-US")}</td>
+          <td class="num">${r.context.toLocaleString("en-US")}</td>
+          <td class="num">${r.compute.toLocaleString("en-US")}</td>
+          <td class="num">${r.unaccounted != null ? r.unaccounted.toLocaleString("en-US") : "—"}</td>
+        </tr>`
+      )
+      .join("");
+    $("mem-meta").textContent = `unit: ${mem.unit} · ${mem.rows.filter((r) => r.kind === "device").length} devices + host`;
+  }
+
+  // Errors / warnings.
+  renderIssues();
+}
+
+function renderIssues() {
+  const all = issues();
+  const filtered = errorFilter === "all" ? all : all.filter((i) => i.category === errorFilter);
+
+  // Filter buttons with counts.
+  const counts: Record<string, number> = { all: all.length };
+  for (const i of all) counts[i.category] = (counts[i.category] ?? 0) + 1;
+  for (const key of ["all", "oom", "http", "cancelled", "security"] as const) {
+    const btn = document.getElementById(`f-${key}`);
+    if (btn) {
+      btn.textContent = `${key} (${counts[key] ?? 0})`;
+      btn.classList.toggle("active", errorFilter === key);
+    }
+  }
+
+  const list = $("issue-list");
+  const MAX = 300;
+  const slice = filtered.slice(-MAX).reverse();
+  if (slice.length === 0) {
+    list.innerHTML = `<div class="empty">${state.file == null ? "no file loaded" : "nothing matches this filter"}</div>`;
+  } else {
+    list.innerHTML = slice
+      .map(
+        (i) => `<div class="issue ${i.level}">
+          <span class="issue-time">${fmtClock(i.time)}</span>
+          <span class="issue-cat cat-${i.category}">${i.category}</span>
+          <span class="issue-msg">${escapeHtml(i.message)}</span>
+        </div>`
+      )
+      .join("");
+  }
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function markDirty() {
+  if (dirty) return;
+  dirty = true;
+  requestAnimationFrame(render);
+}
+
+// ---------------------------------------------------------------------------
+// Wiring
+// ---------------------------------------------------------------------------
+
+async function init() {
+  const sel = $("file-select") as HTMLSelectElement;
+  sel.addEventListener("change", () => {
+    if (sel.value) loadFile(sel.value);
+  });
+
+  for (const key of ["all", "oom", "http", "cancelled", "security"] as const) {
+    const btn = document.getElementById(`f-${key}`);
+    btn?.addEventListener("click", () => {
+      errorFilter = key;
+      renderIssues();
+    });
+  }
+
+  // Left nav: switch between Performance and Logs pages.
+  const navItems = document.querySelectorAll<HTMLElement>(".nav-item");
+  const pages: Record<string, HTMLElement> = {
+    performance: document.getElementById("page-performance") as HTMLElement,
+    logs: document.getElementById("page-logs") as HTMLElement,
+  };
+  navItems.forEach((item) => {
+    item.addEventListener("click", () => {
+      const page = item.dataset.page;
+      if (!page || !pages[page]) return;
+      navItems.forEach((n) => n.classList.toggle("active", n === item));
+      for (const [name, el] of Object.entries(pages)) el.hidden = name !== page;
+      // Resize charts when the performance page becomes visible.
+      if (page === "performance") resizeCharts();
+    });
+  });
+
+  makeCharts();
+  resizeCharts();
+  window.addEventListener("resize", resizeCharts);
+
+  try {
+    state.files = await apiFiles();
+  } catch (err) {
+    console.error(err);
+    return;
+  }
+
+  sel.innerHTML =
+    `<option value="">— pick a log file —</option>` +
+    state.files
+      .map((f) => `<option value="${f.name}">${f.name} (${fmtBytes(f.size)})</option>`)
+      .join("");
+
+  // Default to the most recent file (the API sorts by mtime desc).
+  if (state.files.length > 0) {
+    sel.value = state.files[0].name;
+    loadFile(state.files[0].name);
+  }
+}
+
+init();

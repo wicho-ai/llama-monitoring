@@ -1,0 +1,25 @@
+{
+  "name": "llama-monitoring",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k \"LOG_DIR=./tmp tsx backend/index.ts\" \"vite\"",
+    "build": "vite build",
+    "start": "tsx backend/index.ts",
+    "prod": "npm run build && npm start",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx test/parser.test.ts"
+  },
+  "dependencies": {
+    "uplot": "^1.6.32"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "concurrently": "^10.0.7",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0"
+  }
+}
