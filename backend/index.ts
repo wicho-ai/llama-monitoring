@@ -24,6 +24,325 @@ const ROOT = path.resolve(
 // Built dashboard (vite build outputs to dist/). Override with DIST_DIR.
 const DIST_DIR = path.resolve(process.env.DIST_DIR ?? path.join(PROJECT_ROOT, "dist"));
 
+// Rotated shards: the live log file is copied (complete lines only) into
+// shard files under SHARD_DIR, each capped at SHARD_MAX_BYTES.
+// The UI only ever sees shards; the live file is never exposed.
+const SHARD_DIR = path.resolve(
+  process.env.SHARD_DIR ?? path.join(ROOT, "shards"),
+);
+const SHARD_MAX_BYTES = Math.max(
+  1024,
+  Number(process.env.SHARD_MAX_BYTES ?? 2 * 1024 * 1024) || 2 * 1024 * 1024,
+);
+
+/** Zero-pad a sequence number to 5 digits: 1 -> "00001". */
+function padSeq(seq: number): string {
+  return String(Math.max(0, Math.floor(seq))).padStart(5, "0");
+}
+
+/**
+ * Shard filename for a live log file's basename and a 1-based sequence:
+ * "server.log" + 1 -> "server.log.shard-00001_20261130T084741Z.jsonl".
+ * The sequence (zero-padded) gives correct ordering; the timestamp is for
+ * humans. Pure so concat/split can reuse the naming.
+ */
+function shardName(logBase: string, seq: number, at: Date = new Date()): string {
+  const ts = at.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+  return `${logBase}.shard-${padSeq(seq)}_${ts}.jsonl`;
+}
+
+/** Extract the sequence number from a shard filename, or null if it doesn't match. */
+export function seqFromShardName(name: string): number | null {
+  // Timestamp is YYYYMMDDTHHMMSSZ (8 digits, a T, 6 digits), not 14 bare digits.
+  const m = name.match(/\.shard-(\d+)_\d{8}T\d{6}Z\.jsonl$/);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * List shard files in SHARD_DIR, sorted by sequence number (oldest first).
+ * Returns {name, size, mtime} per shard. Pure w.r.t. the directory contents.
+ */
+function listShards(dir: string): { name: string; size: number; mtime: number }[] {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const segs: { name: string; size: number; mtime: number; seq: number }[] = [];
+  for (const e of entries) {
+    if (!e.isFile()) continue;
+    const seq = seqFromShardName(e.name);
+    if (seq === null) continue;
+    const st = fs.statSync(path.join(dir, e.name));
+    segs.push({ name: e.name, size: st.size, mtime: st.mtimeMs, seq });
+  }
+  segs.sort((a, b) => a.seq - b.seq);
+  return segs.map(({ seq: _seq, ...rest }) => rest);
+}
+
+/**
+ * Highest sequence number among existing shards in SHARD_DIR, or 0 if
+ * there are none — so numbering continues after a server restart.
+ */
+function nextSequence(dir: string): number {
+  const seqs = listShards(dir)
+    .map((s) => seqFromShardName(s.name))
+    .filter((n): n is number => n !== null);
+  const highest = seqs.reduce((max, n) => Math.max(max, n), 0);
+  return highest + 1;
+}
+
+// ---------------------------------------------------------------------------
+// Rotation engine
+//
+// The live log file is the single source of truth and is only ever read, never
+// truncated or renamed. New bytes are copied (complete lines only) into rotated
+// shard files under SHARD_DIR, each capped at SHARD_MAX_BYTES. Rotation
+// only ever cuts on a line boundary, so every shard stays valid JSONL.
+//
+// State is keyed by the live file's basename so multiple live files can rotate
+// independently. The split logic lives in small pure functions (bufferComplete-
+// Lines, and the naming/listing above) so a later concat/split pass can reuse it.
+// ---------------------------------------------------------------------------
+
+type RotationState = {
+  /** The live log file's basename (e.g. "llama.20261130_084741.jsonl"). */
+  liveBase: string;
+  /** 1-based sequence of the shard currently being written. */
+  seq: number;
+  /** Path of the current shard, or null until the first line lands. */
+  currentPath: string | null;
+  /** Bytes already written to the current shard. */
+  bytes: number;
+  /** A trailing partial line waiting for its newline to complete it. */
+  pending: Buffer;
+  /** How far we've read from the live file (its own read position). */
+  liveOffset: number;
+  /**
+   * Total complete lines copied into shards for this live file so far.
+   * A global, monotonic line number the SSE uses so its `line` field never
+   * goes backwards across rotations or client reconnects (the client dedupes
+   * on it).
+   */
+  totalLines: number;
+};
+
+/** One entry per live file, keyed by the live file's basename. */
+const rotations = new Map<string, RotationState>();
+
+/**
+ * Split a buffer into complete lines and any trailing partial line. Pure, so
+ * the same split can be reused by a later concat/split pass. A "complete line"
+ * is everything up to and including its newline; the partial tail is whatever
+ * follows the last newline (kept until it completes).
+ */
+export function bufferCompleteLines(buf: Buffer): { lines: Buffer[]; leftover: Buffer } {
+  const lines: Buffer[] = [];
+  let pos = 0;
+  for (;;) {
+    const nl = buf.indexOf(10, pos);
+    if (nl === -1) break;
+    lines.push(buf.subarray(pos, nl + 1));
+    pos = nl + 1;
+  }
+  return { lines, leftover: buf.subarray(pos) };
+}
+
+/** Open (or create) SHARD_DIR if needed. */
+function ensureShardDir(): void {
+  fs.mkdirSync(SHARD_DIR, { recursive: true });
+}
+
+/** Absolute path of the shard for `st` at its current sequence. */
+function shardPathFor(st: RotationState): string {
+  return path.join(SHARD_DIR, shardName(st.liveBase, st.seq));
+}
+
+/**
+ * Point at the current shard (at st.seq) and make sure SHARD_DIR exists.
+ * Does not change the sequence — used to open the first shard, or after a
+ * rotate. The file is created lazily on the first append, so an empty shard
+ * never appears in listShards.
+ */
+function openCurrent(st: RotationState): void {
+  ensureShardDir();
+  st.currentPath = shardPathFor(st);
+}
+
+/**
+ * Finish the current shard and advance to the next sequence. The next append
+ * will open a fresh shard at the new sequence.
+ */
+function rotate(st: RotationState): void {
+  st.seq += 1;
+  st.bytes = 0;
+  st.currentPath = null;
+}
+
+/**
+ * Append one complete line to the current shard. If no shard is open yet,
+ * open the first one at the current sequence (no increment). If the line would
+ * not fit in the open shard, rotate first. After appending, if the shard
+ * has reached the cap, rotate so the next line starts fresh. Appends are
+ * synchronous so a shard is fully on disk before feedLiveFile returns — the
+ * SSE tailer can read it with no gap. Only whole lines ever cross a boundary.
+ */
+function appendLine(st: RotationState, line: Buffer): void {
+  if (st.currentPath === null) {
+    openCurrent(st);
+  } else if (st.bytes + line.length > SHARD_MAX_BYTES) {
+    // The line won't fit; start a fresh shard for it. (A single line longer
+    // than the cap still gets its own shard — lines are never split.)
+    rotate(st);
+    openCurrent(st);
+  }
+  const p = st.currentPath;
+  if (p === null) return; // unreachable: openCurrent always sets it
+  fs.appendFileSync(p, line);
+  st.bytes += line.length;
+  st.totalLines += 1;
+  if (st.bytes >= SHARD_MAX_BYTES) rotate(st);
+}
+
+/**
+ * Read new bytes from the live file (from the engine's own read position) and
+ * feed them through the rotation engine. The live file is only ever read here;
+ * it is never truncated or renamed. Returns the number of new bytes consumed.
+ */
+export function feedLiveFile(livePath: string): number {
+  const liveBase = path.basename(livePath);
+  let st = rotations.get(liveBase);
+  let start: number;
+  if (st === undefined) {
+    // First time we see this live file: start from the beginning so its
+    // existing content is captured into shards too (not just new bytes).
+    st = {
+      liveBase,
+      seq: nextSequence(SHARD_DIR),
+      currentPath: null,
+      bytes: 0,
+      pending: Buffer.alloc(0),
+      liveOffset: 0,
+      totalLines: 0,
+    };
+    rotations.set(liveBase, st);
+    start = 0;
+  } else {
+    start = st.liveOffset;
+  }
+
+  let size: number;
+  try {
+    size = fs.statSync(livePath).size;
+  } catch {
+    return 0; // live file gone; nothing to feed
+  }
+  if (size <= start) return 0;
+
+  const want = Math.min(size - start, 1_000_000);
+  const fd = fs.openSync(livePath, "r");
+  const buf = Buffer.alloc(want);
+  let got = 0;
+  while (got < want) {
+    const n = fs.readSync(fd, buf, got, want - got, start + got);
+    if (n === 0) break;
+    got += n;
+  }
+  fs.closeSync(fd);
+
+  // Prepend the trailing partial line from the previous feed so a line split
+  // across two reads still lands whole.
+  const combined = Buffer.concat([st.pending, buf.subarray(0, got)]);
+  st.pending = Buffer.alloc(0);
+  const { lines, leftover } = bufferCompleteLines(combined);
+  for (const line of lines) appendLine(st, line);
+  st.pending = leftover;
+  st.liveOffset = start + got;
+  return got;
+}
+
+/**
+ * The shard currently receiving new lines for a live file, or null if none
+ * exists yet. If the rotation engine has an open shard, that is the active
+ * one; otherwise (just rotated, waiting for the next line to open a fresh
+ * shard) it is the highest-sequence shard already written for this file.
+ * The SSE tails this and follows it forward as it rotates.
+ */
+export function activeShardPath(liveBase: string): string | null {
+  const st = rotations.get(liveBase);
+  if (st === undefined) return null;
+  if (st.currentPath !== null) return st.currentPath;
+  // No open shard: the active one is the newest shard written for this
+  // live file. listShards sorts by sequence ascending, so the last match is
+  // the highest. The ".shard-" delimiter in the name keeps the prefix match
+  // unambiguous even if one live base is a prefix of another.
+  const segs = listShards(SHARD_DIR).filter((s) =>
+    s.name.startsWith(liveBase + ".shard-"),
+  );
+  if (segs.length === 0) return null;
+  return path.join(SHARD_DIR, segs[segs.length - 1].name);
+}
+
+// ---------------------------------------------------------------------------
+// Live-file watcher
+//
+// The live log file is the single source of truth: it is only ever read, never
+// truncated or renamed. A background loop reads its new bytes and feeds them
+// through the rotation engine, which copies complete lines into shard files
+// under SHARD_DIR. The UI only ever sees those shards.
+// ---------------------------------------------------------------------------
+
+/**
+ * The live log file to watch. LIVE_LOG_FILE names it explicitly; otherwise it
+ * is the most recent top-level .jsonl in ROOT by mtime. llama.cpp writes
+ * forever to one live file, so the newest top-level log is the active one and
+ * older ones (previous sessions) are left untouched.
+ */
+function resolveLiveFile(): string | null {
+  if (process.env.LIVE_LOG_FILE) {
+    const p = path.resolve(ROOT, process.env.LIVE_LOG_FILE);
+    if (p !== ROOT && p.startsWith(ROOT + path.sep) && fs.existsSync(p) && fs.statSync(p).isFile()) {
+      return p;
+    }
+    return null;
+  }
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(ROOT, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  let best: { name: string; mtime: number } | null = null;
+  for (const e of entries) {
+    if (!e.isFile() || !e.name.endsWith(".jsonl")) continue;
+    const st = fs.statSync(path.join(ROOT, e.name));
+    if (best === null || st.mtimeMs > best.mtime) best = { name: e.name, mtime: st.mtimeMs };
+  }
+  return best === null ? null : path.join(ROOT, best.name);
+}
+
+/**
+ * Start the background loop that feeds the live file into the rotation engine.
+ * A 500 ms tick is enough: feedLiveFile only reads bytes appended since the
+ * last tick, so it is a cheap no-op when nothing new has landed. The SSE side
+ * (fs.watch plus its own 1 s safety net) then delivers the new shard lines
+ * to the dashboard, so end-to-end latency stays well under a second.
+ */
+function startRotationWatcher(): void {
+  const tick = () => {
+    const live = resolveLiveFile();
+    if (live === null) return;
+    try {
+      feedLiveFile(live);
+    } catch (err) {
+      console.error("[rotation] feed failed:", err);
+    }
+  };
+  tick(); // feed once immediately so the first lines land without waiting
+  setInterval(tick, 500);
+}
+
 const CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -76,11 +395,16 @@ function sendError(res: http.ServerResponse, status: number, message: string) {
   sendJson(res, status, { error: message });
 }
 
-/** Resolve a ?name= param to a file path inside ROOT, or null if it escapes. */
-function resolveFile(name: string | null): string | null {
+/**
+ * Resolve a shard name to a path inside SHARD_DIR, or null if it isn't a
+ * shard name or escapes the directory. The UI only ever names shards, so
+ * the stream (and file) endpoints resolve against SHARD_DIR, not ROOT.
+ */
+function resolveShard(name: string | null): string | null {
   if (!name) return null;
-  const p = path.resolve(ROOT, name);
-  if (p !== ROOT && !p.startsWith(ROOT + path.sep)) return null;
+  if (seqFromShardName(name) === null) return null; // not a shard name
+  const p = path.resolve(SHARD_DIR, name);
+  if (p !== SHARD_DIR && !p.startsWith(SHARD_DIR + path.sep)) return null;
   return p;
 }
 
@@ -211,25 +535,20 @@ function countNewlines(filePath: string, upTo: number): number {
   return count;
 }
 
+/**
+ * List the rotated shards in SHARD_DIR (the live file is never exposed).
+ * The UI only ever sees shards, so this is what the file picker shows.
+ * Sorted by mtime descending (newest first) — the frontend defaults to
+ * files[0], which should be the most recently written shard.
+ */
 function handleFiles(res: http.ServerResponse) {
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(ROOT, { withFileTypes: true });
-  } catch {
-    return sendError(res, 404, `log directory not found: ${ROOT}`);
-  }
-  const files = entries
-    .filter((e) => e.isFile())
-    .map((e) => {
-      const st = fs.statSync(path.join(ROOT, e.name));
-      return { name: e.name, size: st.size, mtime: st.mtimeMs };
-    })
-    .sort((a, b) => b.mtime - a.mtime);
+  const files = listShards(SHARD_DIR).sort((a, b) => b.mtime - a.mtime);
   sendJson(res, 200, files);
 }
 
 function handleFile(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
-  const filePath = resolveFile(url.searchParams.get("name"));
+  // The UI names shards (in SHARD_DIR); the live file is never exposed.
+  const filePath = resolveShard(url.searchParams.get("name"));
   if (!filePath) return sendError(res, 400, "missing or invalid name");
   if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
     return sendError(res, 404, `file not found: ${url.searchParams.get("name")}`);
@@ -253,20 +572,28 @@ function handleFile(req: http.IncomingMessage, res: http.ServerResponse, url: UR
 }
 
 /**
- * SSE endpoint: opens a long-lived connection and pushes each line appended to
- * the file after the connection opens. Each event is `event: line` with a JSON
- * payload {line, type, time, level, msg} where `line` is the 1-based line number
- * (matching the `since` numbering). fs.watch gives low latency; a 1s interval is
- * a safety net so a missed watch event never loses a line.
+ * SSE endpoint: opens a long-lived connection and pushes each new line as it
+ * lands in the selected shard. Each event is `event: line` with a JSON
+ * payload {line, type, time, level, msg} where `line` is a 1-based number that
+ * only ever increases for the lifetime of the stream.
+ *
+ * The engine appends whole lines to the active shard, so the tailer only
+ * ever sees complete lines. When the user has selected the *live* (active)
+ * shard and it rotates, the tailer follows forward to the next one and
+ * re-baselines the line counter from the engine's global count, so there is no
+ * gap and no duplicate. Selecting an older, already-completed shard just
+ * tails that one file and never jumps. fs.watch gives low latency; a 1 s
+ * interval is a safety net so a missed watch event never loses a line.
  */
 function handleStream(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
   const name = url.searchParams.get("name");
-  const filePath = resolveFile(name);
+  if (!name) return sendError(res, 400, "missing or invalid name");
+  // The UI names shards (in SHARD_DIR); the live file is never exposed.
+  const filePath = resolveShard(name);
   if (!filePath) return sendError(res, 400, "missing or invalid name");
   if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
     return sendError(res, 404, `file not found: ${name}`);
   }
-  const file = filePath;
 
   res.writeHead(200, {
     "content-type": "text/event-stream",
@@ -276,30 +603,46 @@ function handleStream(req: http.IncomingMessage, res: http.ServerResponse, url: 
   });
   res.write(": connected\n\n");
 
-  let byteOffset = fs.statSync(file).size;
-  let lineCount = countNewlines(file, byteOffset);
+  // The live file this shard belongs to, so we can tell when it rotates and
+  // re-baseline the line counter from the rotation engine.
+  const liveBase = name.replace(/\.shard-\d+_\d{8}T\d{6}Z\.jsonl$/, "");
+
+  // Only follow the active shard forward if the user actually selected it.
+  // Picking an older, already-completed shard means "tail just this file",
+  // so we must not jump to the live one.
+  const requested = path.resolve(filePath);
+  const activeAtConnect = activeShardPath(liveBase);
+  const follow = activeAtConnect !== null && path.resolve(activeAtConnect) === requested;
+
+  let segPath = requested;
+  let byteOffset = fs.statSync(segPath).size;
+  // Baseline the line counter from the file itself (its own line count), so a
+  // stream on an older shard numbers from that shard's lines, and a stream
+  // on the active one continues from where the engine's global count stands.
+  let lineCount = countNewlines(segPath, byteOffset);
   let closed = false;
   let tick = 0;
   let watcher: fs.FSWatcher | null = null;
   let timer: NodeJS.Timeout | null = null;
 
-  function pushNewLines() {
+  // Read and emit the complete lines appended to segPath since byteOffset,
+  // advancing byteOffset and lineCount. No-op if nothing new has landed.
+  function emitNewLines() {
     if (closed) return;
     let size: number;
     try {
-      size = fs.statSync(file).size;
+      size = fs.statSync(segPath).size;
     } catch {
-      return;
+      return; // shard momentarily unreadable; next tick retries
     }
     if (size < byteOffset) {
-      // File was truncated or replaced: re-baseline without re-sending old content.
+      // Shouldn't happen (shards are only appended to), but re-baseline.
       byteOffset = size;
-      lineCount = countNewlines(file, size);
       return;
     }
     if (size === byteOffset) return;
 
-    const fd = fs.openSync(file, "r");
+    const fd = fs.openSync(segPath, "r");
     const want = Math.min(size - byteOffset, 1_000_000);
     const buf = Buffer.alloc(want);
     let got = 0;
@@ -311,7 +654,7 @@ function handleStream(req: http.IncomingMessage, res: http.ServerResponse, url: 
     fs.closeSync(fd);
 
     const complete = buf.lastIndexOf(10);
-    if (complete === -1) return; // no full line yet
+    if (complete === -1) return; // no full line yet (defensive)
 
     let pos = 0;
     while (pos <= complete) {
@@ -327,6 +670,57 @@ function handleStream(req: http.IncomingMessage, res: http.ServerResponse, url: 
     byteOffset += complete + 1;
   }
 
+  function pushNewLines() {
+    if (closed) return;
+
+    // When following the live shard and the engine has rotated to a newer
+    // one, first drain the old shard to EOF (so the lines it still holds are
+    // not lost at the boundary), then follow forward and keep counting — the
+    // counter is never re-baselined, so `line` stays monotonic with no gap.
+    if (follow) {
+      const active = activeShardPath(liveBase);
+      if (active !== null && path.resolve(active) !== segPath) {
+        // The engine may have rotated more than once since the last tick, so
+        // the active shard can be several ahead of the one we're on. Drain
+        // the shard we're on to EOF, then walk forward through every
+        // intermediate shard (each is complete: the engine only rotates on
+        // whole lines) so no lines are lost at the boundary. The line counter
+        // is never reset, so it stays monotonic across the walk.
+        emitNewLines(); // drain the shard we're on
+        const curSeq = seqFromShardName(path.basename(segPath)) ?? 0;
+        const activeSeq = seqFromShardName(path.basename(active)) ?? 0;
+        const segs = listShards(SHARD_DIR)
+          .filter((s) => s.name.startsWith(liveBase + ".shard-"))
+          .sort((a, b) => (seqFromShardName(a.name) ?? 0) - (seqFromShardName(b.name) ?? 0));
+        for (const s of segs) {
+          const seq = seqFromShardName(s.name) ?? 0;
+          if (seq <= curSeq) continue;
+          if (seq >= activeSeq) break; // the active one is read below, from 0
+          segPath = path.join(SHARD_DIR, s.name);
+          byteOffset = 0;
+          // emitNewLines reads at most 1 MB per call; loop until drained.
+          for (;;) {
+            let size;
+            try { size = fs.statSync(segPath).size; } catch { break; }
+            if (byteOffset >= size) break;
+            emitNewLines();
+          }
+        }
+        // The active shard is read from its start by the final emitNewLines
+        // below (byteOffset 0), so it is deliberately left out of the walk.
+        segPath = path.resolve(active);
+        byteOffset = 0;
+        try {
+          watcher?.close();
+          watcher = fs.watch(segPath, () => pushNewLines());
+        } catch {
+          watcher = null; // the interval below still delivers
+        }
+      }
+    }
+    emitNewLines();
+  }
+
   function close() {
     if (closed) return;
     closed = true;
@@ -336,7 +730,7 @@ function handleStream(req: http.IncomingMessage, res: http.ServerResponse, url: 
   }
 
   try {
-    watcher = fs.watch(file, () => pushNewLines());
+    watcher = fs.watch(segPath, () => pushNewLines());
   } catch {
     watcher = null; // the interval below still delivers
   }
@@ -370,4 +764,5 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, () => {
   console.log(`[server] listening on http://localhost:${PORT}, serving ${ROOT}`);
+  startRotationWatcher();
 });
