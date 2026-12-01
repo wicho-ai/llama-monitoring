@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "concurrently -k \"LOG_DIR=./tmp tsx backend/index.ts\" \"vite\"",
+    "dev": "concurrently -k \"tsx backend/index.ts --llama-log-file ./tmp\" \"vite\"",
     "build": "vite build",
     "start": "tsx backend/index.ts",
     "prod": "npm run build && npm start",

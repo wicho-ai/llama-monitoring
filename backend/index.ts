@@ -1,5 +1,6 @@
 import http from "node:http";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -16,23 +17,79 @@ import { fileURLToPath } from "node:url";
 // Read-only: the server never writes to the log files.
 // 3800 is reserved for this project's log server. Do NOT use 517X — those are wicho's.
 
-const PORT = Number(process.env.PORT ?? 3800);
+// Command-line arguments. With npm, arguments after `npm start --` reach the
+// server; run `npm start -- --help` to see them. Each also has an env-var
+// fallback (PORT, LOG_FILE, LOG_DIR, DIST_DIR, SHARD_DIR, SHARD_MAX_BYTES)
+// for callers that prefer the environment.
+function parseArgs(argv: string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--help" || a === "-h") {
+      console.log(
+        [
+          "Usage: tsx backend/index.ts [options]",
+          "",
+          "Options (env fallback shown in parentheses):",
+          "  --llama-log-file <path>  the live llama.cpp log file, or a directory to auto-pick the newest .jsonl (LOG_FILE)",
+          "  --port <n>            port to listen on (PORT, default 3800)",
+          "  --shard-dir <dir>   where rotated shards go (SHARD_DIR, default <log dir>/shards)",
+          "  --shard-max-bytes <n>  cap per shard, min 1 KB (SHARD_MAX_BYTES, default 2 MB)",
+          "  --dist-dir <dir>      built dashboard to serve (DIST_DIR, default ./dist)",
+        ].join("\n"),
+      );
+      process.exit(0);
+    }
+    if (!a.startsWith("--")) continue;
+    const eq = a.indexOf("=");
+    if (eq !== -1) {
+      out[a.slice(2, eq)] = a.slice(eq + 1);
+    } else {
+      const v = argv[i + 1];
+      if (v === undefined || v.startsWith("--")) {
+        console.error(`Missing value for ${a}`);
+        process.exit(1);
+      }
+      out[a.slice(2)] = v;
+      i++;
+    }
+  }
+  return out;
+}
+
+const ARGS = parseArgs(process.argv.slice(2));
+
+const PORT = Number(ARGS.port ?? process.env.PORT ?? 3800);
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const ROOT = path.resolve(
-  process.env.LOG_DIR ?? path.join(PROJECT_ROOT, "tmp"),
+// The live llama.cpp log file (or a directory to auto-pick the newest .jsonl).
+// --llama-log-file takes a full path; it drives both the live file and the
+// log directory (its parent) that the auto-pick fallback and shards live in.
+const LLM_LOG_FILE = path.resolve(
+  ARGS["llama-log-file"] ?? process.env.LOG_FILE ?? path.join(PROJECT_ROOT, "tmp"),
 );
-// Built dashboard (vite build outputs to dist/). Override with DIST_DIR.
-const DIST_DIR = path.resolve(process.env.DIST_DIR ?? path.join(PROJECT_ROOT, "dist"));
+// Built dashboard (vite build outputs to dist/).
+const DIST_DIR = path.resolve(ARGS["dist-dir"] ?? process.env.DIST_DIR ?? path.join(PROJECT_ROOT, "dist"));
 
 // Rotated shards: the live log file is copied (complete lines only) into
 // shard files under SHARD_DIR, each capped at SHARD_MAX_BYTES.
 // The UI only ever sees shards; the live file is never exposed.
+// Default: ~/.llama-monitoring/shards/<log path>, where <log path> mirrors the
+// log file's own path (minus its filename) so different logs get separate
+// subfolders. This keeps all shards in one place, independent of where the
+// live log file lives.
 const SHARD_DIR = path.resolve(
-  process.env.SHARD_DIR ?? path.join(ROOT, "shards"),
+  ARGS["shard-dir"] ??
+    process.env.SHARD_DIR ??
+    path.join(
+      os.homedir(),
+      ".llama-monitoring",
+      "shards",
+      path.dirname(LLM_LOG_FILE).slice(1),
+    ),
 );
 const SHARD_MAX_BYTES = Math.max(
   1024,
-  Number(process.env.SHARD_MAX_BYTES ?? 2 * 1024 * 1024) || 2 * 1024 * 1024,
+  Number(ARGS["shard-max-bytes"] ?? process.env.SHARD_MAX_BYTES ?? 2 * 1024 * 1024) || 2 * 1024 * 1024,
 );
 
 /** Zero-pad a sequence number to 5 digits: 1 -> "00001". */
@@ -294,32 +351,31 @@ export function activeShardPath(liveBase: string): string | null {
 // ---------------------------------------------------------------------------
 
 /**
- * The live log file to watch. LIVE_LOG_FILE names it explicitly; otherwise it
- * is the most recent top-level .jsonl in ROOT by mtime. llama.cpp writes
- * forever to one live file, so the newest top-level log is the active one and
- * older ones (previous sessions) are left untouched.
+ * The live log file to watch. --llama-log-file names it explicitly; if it is a
+ * directory (or missing), it is the most recent top-level .jsonl in that
+ * directory by mtime. llama.cpp writes forever to one live file, so the newest
+ * top-level log is the active one and older ones (previous sessions) are left
+ * untouched.
  */
 function resolveLiveFile(): string | null {
-  if (process.env.LIVE_LOG_FILE) {
-    const p = path.resolve(ROOT, process.env.LIVE_LOG_FILE);
-    if (p !== ROOT && p.startsWith(ROOT + path.sep) && fs.existsSync(p) && fs.statSync(p).isFile()) {
-      return p;
-    }
-    return null;
+  const target = LLM_LOG_FILE;
+  if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+    return target;
   }
+  // A directory (or a missing path): auto-pick the newest top-level .jsonl.
   let entries: fs.Dirent[];
   try {
-    entries = fs.readdirSync(ROOT, { withFileTypes: true });
+    entries = fs.readdirSync(target, { withFileTypes: true });
   } catch {
     return null;
   }
   let best: { name: string; mtime: number } | null = null;
   for (const e of entries) {
     if (!e.isFile() || !e.name.endsWith(".jsonl")) continue;
-    const st = fs.statSync(path.join(ROOT, e.name));
+    const st = fs.statSync(path.join(target, e.name));
     if (best === null || st.mtimeMs > best.mtime) best = { name: e.name, mtime: st.mtimeMs };
   }
-  return best === null ? null : path.join(ROOT, best.name);
+  return best === null ? null : path.join(target, best.name);
 }
 
 /**
@@ -398,7 +454,7 @@ function sendError(res: http.ServerResponse, status: number, message: string) {
 /**
  * Resolve a shard name to a path inside SHARD_DIR, or null if it isn't a
  * shard name or escapes the directory. The UI only ever names shards, so
- * the stream (and file) endpoints resolve against SHARD_DIR, not ROOT.
+ * the stream (and file) endpoints resolve against SHARD_DIR, not the log dir.
  */
 function resolveShard(name: string | null): string | null {
   if (!name) return null;
@@ -750,7 +806,7 @@ const server = http.createServer((req, res) => {
   }
   switch (url.pathname) {
     case "/api/health":
-      return sendJson(res, 200, { ok: true, service: "llama-monitoring", root: ROOT });
+      return sendJson(res, 200, { ok: true, service: "llama-monitoring", "log-file": LLM_LOG_FILE });
     case "/api/files":
       return handleFiles(res);
     case "/api/file":
@@ -763,6 +819,6 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`[server] listening on http://localhost:${PORT}, serving ${ROOT}`);
+  console.log(`[server] listening on http://localhost:${PORT}, log file ${LLM_LOG_FILE}`);
   startRotationWatcher();
 });
