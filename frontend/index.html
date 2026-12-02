@@ -109,13 +109,22 @@
         <div class="page" id="page-logs" hidden>
           <section class="card">
             <h2>
-              errors &amp; warnings
+              events
               <span class="filters">
                 <button id="f-all" class="filter active">all</button>
-                <button id="f-oom" class="filter">oom</button>
-                <button id="f-http" class="filter">http</button>
-                <button id="f-cancelled" class="filter">cancelled</button>
-                <button id="f-security" class="filter">security</button>
+                <button id="f-timing" class="filter">timing</button>
+                <button id="f-checkpoint" class="filter">ckpt</button>
+                <button id="f-memory" class="filter">memory</button>
+                <button id="f-model" class="filter">model</button>
+                <button id="f-request" class="filter">req</button>
+                <button id="f-cacheState" class="filter">cache stats</button>
+                <button id="f-cacheEntry" class="filter">cache hit</button>
+                <button id="f-slotSelect" class="filter">slot</button>
+                <button id="f-fullReprocess" class="filter">reproc</button>
+                <button id="f-startup" class="filter">start</button>
+                <button id="f-shutdown" class="filter">stop</button>
+                <button id="f-error" class="filter">error</button>
+                <button id="f-warning" class="filter">warn</button>
               </span>
             </h2>
             <div id="issue-list" class="issues"></div>

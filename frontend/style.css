@@ -334,6 +334,7 @@ button.filter.active {
   gap: 10px;
   padding: 5px 8px;
   border-bottom: 1px solid var(--border);
+  border-left: 3px solid var(--border);
   align-items: baseline;
 }
 
@@ -342,7 +343,13 @@ button.filter.active {
 }
 
 .issue.error {
+  border-left-color: var(--red);
   background: rgba(248, 113, 113, 0.05);
+}
+
+.issue.warning {
+  border-left-color: var(--amber);
+  background: rgba(245, 158, 11, 0.05);
 }
 
 .issue-time {
@@ -356,24 +363,56 @@ button.filter.active {
   letter-spacing: 0.04em;
 }
 
-.cat-oom {
-  color: var(--red);
+.kind-timing {
+  color: var(--accent);
 }
 
-.cat-http {
+.kind-checkpoint {
   color: var(--indigo);
 }
 
-.cat-cancelled {
-  color: var(--amber);
-}
-
-.cat-security {
+.kind-memory {
   color: var(--green);
 }
 
-.cat-other {
+.kind-model {
+  color: var(--text);
+}
+
+.kind-request {
+  color: var(--indigo);
+}
+
+.kind-cachestate {
+  color: var(--amber);
+}
+
+.kind-cacheentry {
+  color: var(--amber);
+}
+
+.kind-slotselect {
+  color: var(--text);
+}
+
+.kind-fullreprocess {
+  color: var(--amber);
+}
+
+.kind-startup {
   color: var(--muted);
+}
+
+.kind-shutdown {
+  color: var(--muted);
+}
+
+.kind-error {
+  color: var(--red);
+}
+
+.kind-warning {
+  color: var(--amber);
 }
 
 .issue-msg {

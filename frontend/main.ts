@@ -336,13 +336,69 @@ function lastMemory(): MemoryBreakdown | undefined {
   return undefined;
 }
 
-type Issue = { ev: LogEvent & { kind: "error" | "warning" }; time: number; level: "error" | "warning"; category: string; message: string };
+type Issue = { ev: LogEvent; time: number; kind: LogEvent["kind"]; level: "error" | "warning" | "neutral"; summary: string };
+
+/** One-line summary of an event's content: the message for errors/warnings,
+ *  the key numbers for everything else. */
+function summarize(ev: LogEvent): string {
+  switch (ev.kind) {
+    case "error":
+    case "warning":
+      return ev.message;
+    case "timing": {
+      const parts: string[] = [];
+      if (ev.genTps != null) parts.push(`${ev.genTps.toFixed(1)} gen t/s`);
+      if (ev.promptTps != null) parts.push(`${ev.promptTps.toFixed(0)} prompt t/s`);
+      if (ev.totalMs != null) parts.push(`${ev.totalMs.toFixed(0)} ms total`);
+      if (ev.draftAcceptance != null) parts.push(`draft ${(ev.draftAcceptance * 100).toFixed(0)}%`);
+      if (ev.tg != null) parts.push(`${ev.tg.toFixed(1)} t/s`);
+      if (ev.nTokens != null) parts.push(`${ev.nTokens} tok`);
+      return parts.join(" · ") || "timing";
+    }
+    case "checkpoint":
+      return `${ev.action} checkpoint${ev.index != null ? ` ${ev.index}/${ev.maxIndex ?? "?"}` : ""}` +
+        (ev.nTokens != null ? ` · ${ev.nTokens} tok` : "") +
+        (ev.sizeMib != null ? ` · ${ev.sizeMib} MiB` : "");
+    case "memory": {
+      const devices = ev.breakdown.rows.filter((r) => r.kind === "device").length;
+      return `memory breakdown · ${ev.breakdown.unit} · ${devices} device(s)`;
+    }
+    case "model":
+      return ev.action === "spawn"
+        ? `spawn ${ev.name ?? ""}${ev.portSpawn != null ? ` on :${ev.portSpawn}` : ""}`
+        : ev.action;
+    case "request":
+      return `slot ${ev.slotId ?? "?"} · task ${ev.taskId ?? "?"}` +
+        (ev.nCtxSlot != null ? ` · ctx ${ev.nCtxSlot}` : "") +
+        (ev.promptTokens != null ? ` · ${ev.promptTokens} prompt tok` : "");
+    case "cacheState":
+      return `${ev.prompts} prompts · ${ev.usedMib} MiB` +
+        (ev.limitMib != null ? ` / ${ev.limitMib} MiB limit` : "");
+    case "cacheEntry":
+      return `${ev.address} · ${ev.tokens} tok · ${ev.checkpoints} ckpt · ${ev.sizeMib} MiB`;
+    case "slotSelect":
+      return `slot ${ev.slotId ?? "?"} by ${ev.by}` +
+        (ev.fSimBest != null ? ` · sim ${ev.fSimBest.toFixed(3)}` : "") +
+        (ev.fKeep != null ? ` · keep ${ev.fKeep.toFixed(3)}` : "") +
+        (ev.nTokens != null ? ` · ${ev.nTokens} tok` : "");
+    case "fullReprocess":
+      return `slot ${ev.slotId ?? "?"} · task ${ev.taskId ?? "?"} · full re-process`;
+    case "startup":
+    case "shutdown":
+      return ev.detail;
+  }
+}
 
 function issues(): Issue[] {
   const out: Issue[] = [];
   for (const ev of state.events) {
-    if (ev.kind !== "error" && ev.kind !== "warning") continue;
-    out.push({ ev, time: ev.time, level: ev.kind, category: ev.category, message: ev.message });
+    out.push({
+      ev,
+      time: ev.time,
+      kind: ev.kind,
+      level: ev.kind === "error" ? "error" : ev.kind === "warning" ? "warning" : "neutral",
+      summary: summarize(ev),
+    });
   }
   return out;
 }
@@ -497,7 +553,7 @@ function makeCharts() {
 
 const $ = (id: string) => document.getElementById(id) as HTMLElement;
 
-let errorFilter: "all" | "oom" | "http" | "cancelled" | "security" = "all";
+let errorFilter: "all" | LogEvent["kind"] = "all";
 
 function renderStatus() {
   const models = new Set<string>();
@@ -631,18 +687,50 @@ function render() {
   renderIssues();
 }
 
+const KIND_ORDER: LogEvent["kind"][] = [
+  "timing",
+  "checkpoint",
+  "memory",
+  "model",
+  "request",
+  "cacheState",
+  "cacheEntry",
+  "slotSelect",
+  "fullReprocess",
+  "startup",
+  "shutdown",
+  "error",
+  "warning",
+];
+
+const KIND_LABEL: Record<LogEvent["kind"], string> = {
+  timing: "timing",
+  checkpoint: "ckpt",
+  memory: "memory",
+  model: "model",
+  request: "req",
+  cacheState: "cache stats",
+  cacheEntry: "cache hit",
+  slotSelect: "slot",
+  fullReprocess: "reproc",
+  startup: "start",
+  shutdown: "stop",
+  error: "error",
+  warning: "warn",
+};
+
 function renderIssues() {
   const all = issues();
-  const filtered = errorFilter === "all" ? all : all.filter((i) => i.category === errorFilter);
+  const filtered = errorFilter === "all" ? all : all.filter((i) => i.kind === errorFilter);
 
   // Filter buttons with counts.
   const counts: Record<string, number> = { all: all.length };
-  for (const i of all) counts[i.category] = (counts[i.category] ?? 0) + 1;
-  for (const key of ["all", "oom", "http", "cancelled", "security"] as const) {
-    const btn = document.getElementById(`f-${key}`);
+  for (const i of all) counts[i.kind] = (counts[i.kind] ?? 0) + 1;
+  for (const kind of ["all", ...KIND_ORDER] as const) {
+    const btn = document.getElementById(`f-${kind}`);
     if (btn) {
-      btn.textContent = `${key} (${counts[key] ?? 0})`;
-      btn.classList.toggle("active", errorFilter === key);
+      btn.textContent = `${kind === "all" ? "all" : KIND_LABEL[kind]} (${counts[kind] ?? 0})`;
+      btn.classList.toggle("active", errorFilter === kind);
     }
   }
 
@@ -656,8 +744,8 @@ function renderIssues() {
       .map(
         (i) => `<div class="issue ${i.level}">
           <span class="issue-time">${fmtClock(i.time)}</span>
-          <span class="issue-cat cat-${i.category}">${i.category}</span>
-          <span class="issue-msg">${escapeHtml(i.message)}</span>
+          <span class="issue-cat kind-${i.kind}">${KIND_LABEL[i.kind]}</span>
+          <span class="issue-msg">${escapeHtml(i.summary)}</span>
         </div>`
       )
       .join("");
@@ -684,10 +772,10 @@ async function init() {
     if (sel.value) loadFile(sel.value);
   });
 
-  for (const key of ["all", "oom", "http", "cancelled", "security"] as const) {
-    const btn = document.getElementById(`f-${key}`);
+  for (const kind of ["all", ...KIND_ORDER] as const) {
+    const btn = document.getElementById(`f-${kind}`);
     btn?.addEventListener("click", () => {
-      errorFilter = key;
+      errorFilter = kind;
       renderIssues();
     });
   }
