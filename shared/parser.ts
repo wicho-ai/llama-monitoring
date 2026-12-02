@@ -179,6 +179,19 @@ export type LogEvent =
       slotId?: number;
       taskId?: number;
       raw: string;
+    }
+  // "slot release: id N | task T | stop processing: n_tokens = N, truncated = 0":
+  // the request finished (or was stopped). This is the line that closes a
+  // request, so the frontend can stitch the timing lines that belong to it.
+  | {
+      kind: "requestDone";
+      time: number;
+      port?: number;
+      slotId?: number;
+      taskId?: number;
+      nTokens?: number;
+      truncated: boolean;
+      raw: string;
     };
 
 // A raw, already-JSON-parsed log line.
@@ -478,6 +491,26 @@ export function parse(line: string): LogEvent | null {
     };
   }
 
+  // Request finished: "slot release: id N | task T | stop processing:
+  // n_tokens = N, truncated = 0". Closes the request that a "new prompt" line
+  // opened.
+  if (msg.includes("stop processing:")) {
+    const slotM = msg.match(/\bid\s+(\d+)\s*\|/);
+    const taskM = msg.match(/\| task\s+(\d+)\s*\|/);
+    const tokM = msg.match(/n_tokens\s*=\s*(\d+)/);
+    const truncM = msg.match(/truncated\s*=\s*(\d+)/);
+    return {
+      kind: "requestDone",
+      time,
+      port,
+      slotId: slotM ? num(slotM[1]) : undefined,
+      taskId: taskM ? num(taskM[1]) : undefined,
+      nTokens: tokM ? num(tokM[1]) : undefined,
+      truncated: truncM ? Number(truncM[1]) !== 0 : false,
+      raw,
+    };
+  }
+
   // Startup.
   if (
     msg.includes("initializing ...") ||
@@ -533,6 +566,7 @@ export type AggregatedStats = {
   startup: number;
   shutdown: number;
   requests: { count: number; promptTokens: { min?: number; max?: number; sum: number; n: number } };
+  requestDone: { count: number; truncated: number };
   cache: {
     states: number;
     entries: number;
@@ -579,6 +613,7 @@ export function parseFile(lines: string[]): AggregatedStats {
     startup: 0,
     shutdown: 0,
     requests: { count: 0, promptTokens: { sum: 0, n: 0 } },
+    requestDone: { count: 0, truncated: 0 },
     cache: { states: 0, entries: 0 },
     slotSelects: { lcp: 0, lru: 0 },
     fullReprocess: 0,
@@ -666,6 +701,11 @@ export function parseFile(lines: string[]): AggregatedStats {
       case "fullReprocess":
         stats.fullReprocess += 1;
         break;
+      case "requestDone": {
+        stats.requestDone.count += 1;
+        if (ev.truncated) stats.requestDone.truncated += 1;
+        break;
+      }
     }
   }
 

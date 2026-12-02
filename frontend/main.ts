@@ -278,6 +278,69 @@ function requestSeries(): { data: (number | null)[][]; total: number; promptToke
   };
 }
 
+// One row in the per-request table: a "new prompt" line opens a request, the
+// timing lines that follow it (prompt eval / eval / total time / draft
+// acceptance) fill in the numbers, and the "stop processing" line closes it.
+// The task id is not a reliable key (it resets to 0 in single-slot runs), so
+// requests are stitched in file order: each request takes the timing events
+// between its "new prompt" and its "stop processing".
+type RequestRow = {
+  index: number;
+  time: number;
+  promptTokens?: number;
+  nCtxSlot?: number;
+  prefillTps?: number;
+  prefillMs?: number;
+  genTps?: number;
+  genTokens?: number;
+  totalMs?: number;
+  draftAcceptance?: number;
+  done: boolean;
+  truncated: boolean;
+};
+
+function requestRows(): RequestRow[] {
+  const events = state.events;
+  const N = events.length;
+  const rows: RequestRow[] = [];
+  let cur: RequestRow | null = null;
+  let i = 0;
+  let idx = 0;
+  while (i < N) {
+    const ev = events[i];
+    if (ev.kind === "request") {
+      cur = {
+        index: ++idx,
+        time: ev.time,
+        promptTokens: ev.promptTokens,
+        nCtxSlot: ev.nCtxSlot,
+        done: false,
+        truncated: false,
+      };
+      rows.push(cur);
+      i++;
+      continue;
+    }
+    if (ev.kind === "timing" && cur) {
+      if (ev.promptTps != null) { cur.prefillTps = ev.promptTps; }
+      if (ev.genTps != null) { cur.genTps = ev.genTps; cur.genTokens = ev.nTokens; }
+      if (ev.totalMs != null) { cur.totalMs = ev.totalMs; }
+      if (ev.draftAcceptance != null) { cur.draftAcceptance = ev.draftAcceptance; }
+      i++;
+      continue;
+    }
+    if (ev.kind === "requestDone" && cur) {
+      cur.done = true;
+      cur.truncated = ev.truncated;
+      cur = null;
+      i++;
+      continue;
+    }
+    i++;
+  }
+  return rows;
+}
+
 /**
  * uPlot aligned data for the prompt cache chart: MiB used over time (step
  * line: the last reported value in each bin), binned to at most ~600 points.
@@ -383,6 +446,9 @@ function summarize(ev: LogEvent): string {
         (ev.nTokens != null ? ` · ${ev.nTokens} tok` : "");
     case "fullReprocess":
       return `slot ${ev.slotId ?? "?"} · task ${ev.taskId ?? "?"} · full re-process`;
+    case "requestDone":
+      return `stop processing${ev.nTokens != null ? ` · ${ev.nTokens} tok` : ""}` +
+        (ev.truncated ? " · truncated" : "");
     case "startup":
     case "shutdown":
       return ev.detail;
@@ -651,6 +717,9 @@ function render() {
       : `${fmtNum(reqs.total)} requests · median prompt ${med != null ? fmtNum(Math.round(med)) : "—"} tok` +
         (reuseTotal > 0 ? ` · prefix reuse ${((lcp / reuseTotal) * 100).toFixed(1)}%` : "");
 
+  // Per-request table.
+  renderRequestTable();
+
   // Prompt cache chart + meta.
   const cs = cacheStateSeries();
   if (charts[3]) charts[3].chart.setData(aligned(cs.data));
@@ -693,6 +762,7 @@ const KIND_ORDER: LogEvent["kind"][] = [
   "memory",
   "model",
   "request",
+  "requestDone",
   "cacheState",
   "cacheEntry",
   "slotSelect",
@@ -709,6 +779,7 @@ const KIND_LABEL: Record<LogEvent["kind"], string> = {
   memory: "memory",
   model: "model",
   request: "req",
+  requestDone: "done",
   cacheState: "cache stats",
   cacheEntry: "cache hit",
   slotSelect: "slot",
@@ -750,6 +821,54 @@ function renderIssues() {
       )
       .join("");
   }
+}
+
+function renderRequestTable() {
+  const body = $("req-body") as HTMLTableSectionElement;
+  const meta = $("req-table-meta");
+  if (state.file == null) {
+    body.innerHTML = `<tr><td colspan="8" class="empty">no file loaded</td></tr>`;
+    meta.textContent = "";
+    return;
+  }
+  const rows = requestRows();
+  // The log's `time` is ms since the instance started, so the first request's
+  // time is the offset to subtract to show "elapsed since log start".
+  const t0 = rows.length > 0 ? rows[0].time : 0;
+  if (rows.length === 0) {
+    body.innerHTML = `<tr><td colspan="8" class="empty">no requests in this file</td></tr>`;
+    meta.textContent = "";
+    return;
+  }
+  const done = rows.filter((r) => r.done).length;
+  const truncated = rows.filter((r) => r.truncated).length;
+  meta.textContent = `${fmtNum(rows.length)} requests · ${fmtNum(done)} completed` +
+    (truncated > 0 ? ` · ${fmtNum(truncated)} truncated` : "");
+
+  // Newest first, capped so a huge log stays fast.
+  const MAX = 200;
+  const slice = rows.slice(-MAX).reverse();
+  const cell = (v: string | number | null | undefined, cls = "") =>
+    v == null ? `<td class="num ${cls}">—</td>` : `<td class="num ${cls}">${v}</td>`;
+  body.innerHTML = slice
+    .map((r) => {
+      const prefill = r.prefillTps != null ? Math.round(r.prefillTps).toLocaleString("en-US") : null;
+      const gen = r.genTps != null ? r.genTps.toFixed(1) : null;
+      const total = r.totalMs != null ? Math.round(r.totalMs / 1000).toLocaleString("en-US") : null;
+      const draft = r.draftAcceptance != null ? (r.draftAcceptance * 100).toFixed(0) + "%" : null;
+      const status = r.truncated ? "truncated" : r.done ? "done" : "running";
+      return `<tr class="${status}">
+        <td class="num">${r.index}</td>
+        <td>${fmtClock(r.time - t0)}</td>
+        ${cell(r.promptTokens != null ? r.promptTokens.toLocaleString("en-US") : null)}
+        ${cell(prefill)}
+        ${cell(gen)}
+        ${cell(total)}
+        ${cell(draft)}
+        <td class="status ${status}">${status}</td>
+      </tr>`;
+    })
+    .join("");
 }
 
 function escapeHtml(s: string): string {

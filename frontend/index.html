@@ -82,6 +82,25 @@
             <div class="chart" id="requests-chart"></div>
           </section>
 
+          <section class="card memory">
+            <h2>per-request <span class="meta" id="req-table-meta">—</span></h2>
+            <table class="mem req">
+              <thead>
+                <tr>
+                  <th class="num">#</th>
+                  <th>time</th>
+                  <th class="num">prompt tok</th>
+                  <th class="num">prefill t/s</th>
+                  <th class="num">gen t/s</th>
+                  <th class="num">total s</th>
+                  <th class="num">draft</th>
+                  <th>status</th>
+                </tr>
+              </thead>
+              <tbody id="req-body"></tbody>
+            </table>
+          </section>
+
           <section class="card half">
             <h2>prompt cache <span class="meta" id="requests-cache-meta">—</span></h2>
             <div class="chart" id="requests-cache-chart"></div>
@@ -117,6 +136,7 @@
                 <button id="f-memory" class="filter">memory</button>
                 <button id="f-model" class="filter">model</button>
                 <button id="f-request" class="filter">req</button>
+                <button id="f-requestDone" class="filter">done</button>
                 <button id="f-cacheState" class="filter">cache stats</button>
                 <button id="f-cacheEntry" class="filter">cache hit</button>
                 <button id="f-slotSelect" class="filter">slot</button>

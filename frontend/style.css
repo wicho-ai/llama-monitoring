@@ -289,6 +289,26 @@ table.mem tr:last-child td {
   padding: 14px 0;
 }
 
+/* Per-request table: cap the height and colour the status cell */
+table.req {
+  max-height: 420px;
+  overflow-y: auto;
+}
+table.req thead th {
+  position: sticky;
+  top: 0;
+  background: var(--bg);
+  z-index: 1;
+}
+table.req td.status {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+table.req td.status.done { color: #5eead4; }
+table.req td.status.running { color: var(--muted); }
+table.req td.status.truncated { color: #f59e0b; }
+
 /* Filters */
 .filters {
   display: inline-flex;
