@@ -76,19 +76,21 @@ const DIST_DIR = path.resolve(ARGS["dist-dir"] ?? process.env.DIST_DIR ?? path.j
 // Rotated shards: the live log file is copied (complete lines only) into
 // shard files under SHARD_DIR, each capped at SHARD_MAX_BYTES.
 // The UI only ever sees shards; the live file is never exposed.
-// Default: ~/.llama-monitoring/shards/<log path>, where <log path> mirrors the
-// log file's own path (minus its filename) so different logs get separate
-// subfolders. This keeps all shards in one place, independent of where the
-// live log file lives.
+// Default: ~/.llama-monitoring/shards/<log folder>, where <log folder> is the
+// folder the live log file lives in, so different logs get separate subfolders.
+// This keeps all shards in one place, independent of where the live log file
+// lives. The folder's absolute path is turned into a relative subfolder by
+// stripping its root: the leading slash on POSIX, or a drive-letter prefix
+// (C:, C:\, C:/) on Windows — a drive-qualified path cannot be appended as a
+// relative subfolder as-is.
+const logDir = path.dirname(LLM_LOG_FILE);
+const logDirSub = logDir
+  .replace(/^[A-Za-z]:[\\/]?/, "") // strip a Windows drive-letter prefix
+  .replace(/^[/\\]+/, ""); // strip the leading separator (POSIX root / leftover)
 const SHARD_DIR = path.resolve(
   ARGS["shard-dir"] ??
     process.env.SHARD_DIR ??
-    path.join(
-      os.homedir(),
-      ".llama-monitoring",
-      "shards",
-      path.dirname(LLM_LOG_FILE).slice(1),
-    ),
+    path.join(os.homedir(), ".llama-monitoring", "shards", logDirSub),
 );
 const SHARD_MAX_BYTES = Math.max(
   1024,
