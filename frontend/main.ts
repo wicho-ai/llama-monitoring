@@ -33,17 +33,18 @@ let loadToken = 0; // guards against a slow load racing a newer one
 let dirty = false;
 let stream: EventSource | null = null;
 
-// Model filter: null = all models, otherwise the port of one model instance
-// (one port = one instance). Every metric reads state through events().
-let activePort: number | null = null;
+// Model filter: null = all models, otherwise a set of ports that share the
+// same model name. Every metric reads state through events().
+let activePorts: Set<number> | null = null;
 
 function events(): LogEvent[] {
-  return activePort == null ? state.events : state.events.filter((e) => e.port === activePort);
+  if (activePorts == null) return state.events;
+  return state.events.filter((e) => e.port != null && activePorts!.has(e.port));
 }
 
-// The distinct model instances in the loaded file, mapped to their names when
-// a spawn/loaded line names them (otherwise just the port number).
-function distinctPorts(): { port: number; name?: string }[] {
+// The distinct models in the loaded file. Ports that share a model name are
+// grouped together; ports without a name are shown individually.
+function distinctModels(): { key: string; label: string; ports: number[] }[] {
   const byPort = new Map<number, string>();
   for (const ev of state.events) {
     if (ev.kind !== "model" || (ev.action !== "spawn" && ev.action !== "loaded")) continue;
@@ -52,21 +53,26 @@ function distinctPorts(): { port: number; name?: string }[] {
     if (ev.name) byPort.set(port, ev.name);
     else byPort.set(port, byPort.get(port) ?? "");
   }
-  return [...byPort.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([port, name]) => ({ port, name: name || undefined }));
+  // Group by name; unnamed ports get their own group keyed by port.
+  const groups = new Map<string, { label: string; ports: number[] }>();
+  for (const [port, name] of [...byPort.entries()].sort((a, b) => a[0] - b[0])) {
+    const key = name || `port-${port}`;
+    if (!groups.has(key)) groups.set(key, { label: name || `port ${port}`, ports: [] });
+    groups.get(key)!.ports.push(port);
+  }
+  return [...groups.entries()].map(([key, g]) => ({ key, ...g }));
 }
 
 // Rebuild the model selector from the loaded file: "all models" first, then
-// one option per distinct port (model name when known, else the port).
+// one option per distinct model (grouped by name).
 function populateModelSelect() {
   const sel = $("model-select") as HTMLSelectElement;
   sel.innerHTML =
     `<option value="">all models</option>` +
-    distinctPorts()
-      .map((m) => `<option value="${m.port}">${m.name ?? `port ${m.port}`}</option>`)
+    distinctModels()
+      .map((m) => `<option value="${m.key}">${m.label}</option>`)
       .join("");
-  activePort = null;
+  activePorts = null;
   sel.value = "";
 }
 
@@ -744,7 +750,13 @@ function renderStatus() {
     memUsed += row.self;
   }
 
-  $("st-models").textContent = models.size ? `${models.size} — ${[...models].join(", ")}` : "—";
+  // When a model filter is active, show that model's name (the spawn events
+  // that carry names are router-level and have no port, so they don't appear
+  // in the filtered events()).
+  const modelLabel = activePorts != null
+    ? (distinctModels().find((m) => m.ports.some((p) => activePorts!.has(p)))?.label ?? "—")
+    : (models.size ? `${models.size} — ${[...models].join(", ")}` : "—");
+  $("st-models").textContent = modelLabel;
   $("st-gpus").textContent = gpus.size
     ? [...gpus].map(([name, count]) => (count > 1 ? `${count} × ${name}` : name)).join(" · ")
     : "—";
@@ -1027,14 +1039,15 @@ function markDirty() {
 // ---------------------------------------------------------------------------
 
 async function init() {
-  const sel = $("file-select") as HTMLSelectElement;
-  sel.addEventListener("change", () => {
-    if (sel.value) loadFile(sel.value);
-  });
-
   const modelSel = $("model-select") as HTMLSelectElement;
   modelSel.addEventListener("change", () => {
-    activePort = modelSel.value ? Number(modelSel.value) : null;
+    const key = modelSel.value;
+    if (!key) {
+      activePorts = null;
+    } else {
+      const model = distinctModels().find((m) => m.key === key);
+      activePorts = model ? new Set(model.ports) : null;
+    }
     markDirty();
   });
 
@@ -1075,15 +1088,8 @@ async function init() {
     return;
   }
 
-  sel.innerHTML =
-    `<option value="">— pick a log file —</option>` +
-    state.files
-      .map((f) => `<option value="${f.name}">${f.name} (${fmtBytes(f.size)})</option>`)
-      .join("");
-
   // Default to the most recent file (the API sorts by mtime desc).
   if (state.files.length > 0) {
-    sel.value = state.files[0].name;
     loadFile(state.files[0].name);
   }
 }
