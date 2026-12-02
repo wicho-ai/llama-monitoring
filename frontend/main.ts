@@ -500,7 +500,6 @@ const $ = (id: string) => document.getElementById(id) as HTMLElement;
 let errorFilter: "all" | "oom" | "http" | "cancelled" | "security" = "all";
 
 function renderStatus() {
-  let uptimeMs = 0;
   const models = new Set<string>();
   const gpus = new Map<string, number>();
   let genTps: number | undefined;
@@ -511,7 +510,6 @@ function renderStatus() {
   let lastBreakdown: MemoryBreakdown | undefined;
 
   for (const ev of state.events) {
-    if (ev.time > uptimeMs) uptimeMs = ev.time;
     switch (ev.kind) {
       case "model":
         if (ev.name) models.add(ev.name);
@@ -548,6 +546,10 @@ function renderStatus() {
     memUsed += row.self;
   }
 
+  // Uptime is the current instance's age: the last event's `time` (ms since
+  // that instance started). The max across the file would instead show the
+  // longest past session, which is not what "since instance start" means.
+  const uptimeMs = state.events.length > 0 ? state.events[state.events.length - 1].time : 0;
   $("st-uptime").textContent = state.file ? fmtUptime(uptimeMs) : "—";
   $("st-models").textContent = models.size ? `${models.size} — ${[...models].join(", ")}` : "—";
   $("st-gpus").textContent = gpus.size
