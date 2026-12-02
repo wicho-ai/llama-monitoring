@@ -88,7 +88,7 @@ async function main() {
   const { spawn } = await import("node:child_process");
   const server = spawn(
     process.execPath,
-    ["--import", "tsx", "backend/index.ts", "--port", String(PORT), "--llama-log-file", LIVE_PATH, "--shard-max-bytes", "1024"],
+    ["--import", "tsx", "backend/index.ts", "--host", "127.0.0.1", "--port", String(PORT), "--llama-log-file", LIVE_PATH, "--shard-max-bytes", "1024"],
     { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] },
   );
   let serverLog = "";

@@ -5,8 +5,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Log server for llama-monitoring.
-// Serves the log files from a configurable directory (LOG_DIR, default ./tmp)
-// with a small, stable API shape so the UI can later point at the real server.
+// Reads a live llama.cpp log file (--llama-log-file, default ./tmp), copies
+// complete lines into capped shards, and serves those shards through a small,
+// stable API shape so the UI can point at the real server.
 //
 //   GET /api/files                      -> [{name,size,mtime}] (one entry per log)
 //   GET /api/file?name=X&offset=N&limit=M  -> {offset, lines:[{type,time,level,msg}]}
@@ -19,7 +20,7 @@ import { fileURLToPath } from "node:url";
 
 // Command-line arguments. With npm, arguments after `npm start --` reach the
 // server; run `npm start -- --help` to see them. Each also has an env-var
-// fallback (PORT, LOG_FILE, LOG_DIR, DIST_DIR, SHARD_DIR, SHARD_MAX_BYTES)
+// fallback (HOST, PORT, LOG_FILE, DIST_DIR, SHARD_DIR, SHARD_MAX_BYTES)
 // for callers that prefer the environment.
 function parseArgs(argv: string[]): Record<string, string> {
   const out: Record<string, string> = {};
@@ -32,6 +33,7 @@ function parseArgs(argv: string[]): Record<string, string> {
           "",
           "Options (env fallback shown in parentheses):",
           "  --llama-log-file <path>  the live llama.cpp log file, or a directory to auto-pick the newest .jsonl (LOG_FILE)",
+          "  --host <addr>         address to bind to (HOST, default localhost)",
           "  --port <n>            port to listen on (PORT, default 3800)",
           "  --shard-dir <dir>   where rotated shards go (SHARD_DIR, default <log dir>/shards)",
           "  --shard-max-bytes <n>  cap per shard, min 1 KB (SHARD_MAX_BYTES, default 32 MB)",
@@ -59,6 +61,7 @@ function parseArgs(argv: string[]): Record<string, string> {
 
 const ARGS = parseArgs(process.argv.slice(2));
 
+const HOST = ARGS.host ?? process.env.HOST ?? "localhost";
 const PORT = Number(ARGS.port ?? process.env.PORT ?? 3800);
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // The live llama.cpp log file (or a directory to auto-pick the newest .jsonl).
@@ -1032,8 +1035,8 @@ const server = http.createServer((req, res) => {
 // Start the server only when run as the entry point, not when the module is
 // imported for its helpers (e.g. by a test).
 if (!process.env.LLAMA_MONITORING_LIB) {
-  server.listen(PORT, () => {
-    console.log(`[server] listening on http://localhost:${PORT}, log file ${LLM_LOG_FILE}`);
+  server.listen(PORT, HOST, () => {
+    console.log(`[server] listening on http://${HOST}:${PORT}, log file ${LLM_LOG_FILE}`);
     startRotationWatcher();
   });
 }

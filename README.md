@@ -51,6 +51,7 @@ npm start -- --llama-log-file /path/to/llama.log.jsonl
 Arguments after `npm start --` reach the server; `npm start -- --help` lists them. Each also has an environment-variable fallback:
 
 - `--llama-log-file <path>` — the live llama.cpp log file, or a directory to auto-pick the newest `.jsonl` in (env `LOG_FILE`, default `./tmp`)
+- `--host <addr>` — address to bind to (env `HOST`, default `localhost`)
 - `--port <n>` — port to listen on (env `PORT`, default 3800)
 - `--shard-dir <dir>` — where rotated shards go (env `SHARD_DIR`, default `~/.llama-monitoring/shards/<log dir>`)
 - `--shard-max-bytes <n>` — cap per shard, minimum 1 KB (env `SHARD_MAX_BYTES`, default 32 MB)
