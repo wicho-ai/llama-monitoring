@@ -18,6 +18,7 @@
     <div class="layout">
       <nav class="sidebar">
         <button class="nav-item active" data-page="performance">Performance</button>
+        <button class="nav-item" data-page="requests">Requests</button>
         <button class="nav-item" data-page="logs">Logs</button>
       </nav>
 
@@ -82,25 +83,6 @@
             <div class="chart" id="requests-chart"></div>
           </section>
 
-          <section class="card memory">
-            <h2>per-request <span class="meta" id="req-table-meta">—</span></h2>
-            <table class="mem req">
-              <thead>
-                <tr>
-                  <th class="num">#</th>
-                  <th>time</th>
-                  <th class="num">prompt tok</th>
-                  <th class="num">prefill t/s</th>
-                  <th class="num">gen t/s</th>
-                  <th class="num">total s</th>
-                  <th class="num">draft</th>
-                  <th>status</th>
-                </tr>
-              </thead>
-              <tbody id="req-body"></tbody>
-            </table>
-          </section>
-
           <section class="card half">
             <h2>prompt cache <span class="meta" id="requests-cache-meta">—</span></h2>
             <div class="chart" id="requests-cache-chart"></div>
@@ -120,6 +102,71 @@
                 </tr>
               </thead>
               <tbody id="mem-body"></tbody>
+            </table>
+          </section>
+        </div>
+
+        <!-- Requests page -->
+        <div class="page" id="page-requests" hidden>
+          <section class="card status" id="req-summary">
+            <div class="stat">
+              <div class="stat-label">requests</div>
+              <div class="stat-value" id="rs-total">—</div>
+              <div class="stat-sub" id="rs-total-sub">in this file</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">completed</div>
+              <div class="stat-value" id="rs-done">—</div>
+              <div class="stat-sub" id="rs-done-sub">finished</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">prompt tok</div>
+              <div class="stat-value" id="rs-prompt">—</div>
+              <div class="stat-sub">median per request</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">prefill</div>
+              <div class="stat-value" id="rs-prefill">—</div>
+              <div class="stat-sub">median t/s</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">gen</div>
+              <div class="stat-value" id="rs-gen">—</div>
+              <div class="stat-sub">median t/s</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">draft acc</div>
+              <div class="stat-value" id="rs-draft">—</div>
+              <div class="stat-sub">median acceptance</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">total time</div>
+              <div class="stat-value" id="rs-totaltime">—</div>
+              <div class="stat-sub">median per request</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">truncated</div>
+              <div class="stat-value" id="rs-trunc">—</div>
+              <div class="stat-sub">stopped early</div>
+            </div>
+          </section>
+
+          <section class="card memory">
+            <h2>per-request <span class="meta" id="req-table-meta">—</span></h2>
+            <table class="mem req">
+              <thead>
+                <tr>
+                  <th class="num">#</th>
+                  <th>time</th>
+                  <th class="num">prompt tok</th>
+                  <th class="num">prefill t/s</th>
+                  <th class="num">gen t/s</th>
+                  <th class="num">total s</th>
+                  <th class="num">draft</th>
+                  <th>status</th>
+                </tr>
+              </thead>
+              <tbody id="req-body"></tbody>
             </table>
           </section>
         </div>

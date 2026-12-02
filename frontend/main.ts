@@ -342,6 +342,34 @@ function requestRows(): RequestRow[] {
 }
 
 /**
+ * Summary of the per-request rows: counts and medians of the numeric columns.
+ * Medians are taken over the rows that actually have a value for that column
+ * (a request with no closing timing block contributes nothing to it).
+ */
+function requestSummary(rows: RequestRow[]): {
+  total: number;
+  done: number;
+  truncated: number;
+  promptMedian?: number;
+  prefillMedian?: number;
+  genMedian?: number;
+  draftMedian?: number;
+  totalMedian?: number;
+} {
+  const med = (vals: number[]) => median(vals);
+  return {
+    total: rows.length,
+    done: rows.filter((r) => r.done).length,
+    truncated: rows.filter((r) => r.truncated).length,
+    promptMedian: med(rows.map((r) => r.promptTokens).filter((v): v is number => v != null)),
+    prefillMedian: med(rows.map((r) => r.prefillTps).filter((v): v is number => v != null)),
+    genMedian: med(rows.map((r) => r.genTps).filter((v): v is number => v != null)),
+    draftMedian: med(rows.map((r) => r.draftAcceptance).filter((v): v is number => v != null)),
+    totalMedian: med(rows.map((r) => r.totalMs).filter((v): v is number => v != null)),
+  };
+}
+
+/**
  * uPlot aligned data for the prompt cache chart: MiB used over time (step
  * line: the last reported value in each bin), binned to at most ~600 points.
  * Also returns the latest value, the peak and the limit from the state lines.
@@ -829,6 +857,7 @@ function renderRequestTable() {
   if (state.file == null) {
     body.innerHTML = `<tr><td colspan="8" class="empty">no file loaded</td></tr>`;
     meta.textContent = "";
+    renderRequestSummary(null);
     return;
   }
   const rows = requestRows();
@@ -838,12 +867,13 @@ function renderRequestTable() {
   if (rows.length === 0) {
     body.innerHTML = `<tr><td colspan="8" class="empty">no requests in this file</td></tr>`;
     meta.textContent = "";
+    renderRequestSummary(null);
     return;
   }
-  const done = rows.filter((r) => r.done).length;
-  const truncated = rows.filter((r) => r.truncated).length;
-  meta.textContent = `${fmtNum(rows.length)} requests · ${fmtNum(done)} completed` +
-    (truncated > 0 ? ` · ${fmtNum(truncated)} truncated` : "");
+  const s = requestSummary(rows);
+  meta.textContent = `${fmtNum(s.total)} requests · ${fmtNum(s.done)} completed` +
+    (s.truncated > 0 ? ` · ${fmtNum(s.truncated)} truncated` : "");
+  renderRequestSummary(s);
 
   // Newest first, capped so a huge log stays fast.
   const MAX = 200;
@@ -869,6 +899,27 @@ function renderRequestTable() {
       </tr>`;
     })
     .join("");
+}
+
+function renderRequestSummary(s: ReturnType<typeof requestSummary> | null) {
+  const set = (id: string, v: string) => { $(id).textContent = v; };
+  if (!s) {
+    for (const id of ["rs-total", "rs-done", "rs-prompt", "rs-prefill", "rs-gen", "rs-draft", "rs-totaltime", "rs-trunc"])
+      set(id, "—");
+    set("rs-total-sub", "in this file");
+    set("rs-done-sub", "finished");
+    return;
+  }
+  set("rs-total", fmtNum(s.total));
+  set("rs-total-sub", "in this file");
+  set("rs-done", fmtNum(s.done));
+  set("rs-done-sub", `${s.total > 0 ? Math.round((s.done / s.total) * 100) : 0}% of all`);
+  set("rs-prompt", s.promptMedian != null ? fmtNum(Math.round(s.promptMedian)) : "—");
+  set("rs-prefill", s.prefillMedian != null ? fmtNum(Math.round(s.prefillMedian)) : "—");
+  set("rs-gen", s.genMedian != null ? s.genMedian.toFixed(1) : "—");
+  set("rs-draft", s.draftMedian != null ? (s.draftMedian * 100).toFixed(0) + "%" : "—");
+  set("rs-totaltime", s.totalMedian != null ? fmtNum(Math.round(s.totalMedian / 1000)) + "s" : "—");
+  set("rs-trunc", s.truncated > 0 ? fmtNum(s.truncated) : "0");
 }
 
 function escapeHtml(s: string): string {
@@ -899,10 +950,11 @@ async function init() {
     });
   }
 
-  // Left nav: switch between Performance and Logs pages.
+  // Left nav: switch between Performance, Requests and Logs pages.
   const navItems = document.querySelectorAll<HTMLElement>(".nav-item");
   const pages: Record<string, HTMLElement> = {
     performance: document.getElementById("page-performance") as HTMLElement,
+    requests: document.getElementById("page-requests") as HTMLElement,
     logs: document.getElementById("page-logs") as HTMLElement,
   };
   navItems.forEach((item) => {

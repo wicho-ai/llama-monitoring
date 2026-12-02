@@ -139,6 +139,14 @@ select {
   grid-template-rows: auto 1fr 1fr auto;
 }
 
+/* Requests page: summary sized to content, the table fills the rest. */
+#page-requests {
+  grid-template-rows: auto 1fr;
+}
+#page-requests .card.memory {
+  align-self: stretch;
+}
+
 .page[hidden] {
   display: none;
 }
