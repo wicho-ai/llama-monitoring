@@ -66,15 +66,6 @@ The server never modifies the live log file. Instead it copies complete lines in
 
 Either way, history in the old shards is preserved and the stitched view stays contiguous.
 
-> **Warning — reverse proxies:** the live update feed at `GET /api/stream` is a Server-Sent Events stream. A proxy in front of the server must **disable response buffering** for it, or live updates will stall until the buffer fills. Example for nginx, on the `/api/stream` location:
->
-> ```
-> proxy_buffering off;
-> proxy_cache off;
-> ```
->
-> Without this, the dashboard loads but stops updating.
-
 ## Developing the tool
 
 For development, `npm run dev` starts both halves with live reload:
@@ -98,15 +89,6 @@ Other scripts:
 - `npm run build` — build the dashboard into `dist/`
 - `npm test` — run the parser, stitch, and stream test suites (the parser uses the small fixture in `test/fixtures/`, not the logs in `tmp/`; the stream test starts a real server on port 3897)
 - `npm run typecheck` — type-check the whole project
-
-> **Warning — reverse proxies:** the live update feed at `GET /api/stream` is a Server-Sent Events stream. A proxy in front of the server must **disable response buffering** for it, or live updates will stall until the buffer fills. Example for nginx, on the `/api/stream` location:
->
-> ```
-> proxy_buffering off;
-> proxy_cache off;
-> ```
->
-> Without this, the dashboard loads but stops updating.
 
 ## Roadmap
 
