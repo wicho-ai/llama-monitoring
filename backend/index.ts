@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 //   GET /api/file?name=X&offset=N&limit=M  -> {offset, lines:[{type,time,level,msg}]}
 //       (name is a log base, offset a line number in the stitched log)
 //   GET /api/stream?name=X              -> SSE: pushes each newly appended line as it appears
+//   GET /api/raw?name=X                 -> the live file's bytes, unfiltered (current session only)
 //   GET /api/health                     -> {ok:true}
 //
 // Read-only: the server never writes to the log files.
@@ -833,6 +834,46 @@ function validLogBase(name: string | null): string | null {
   return name;
 }
 
+/**
+ * GET /api/raw?name=X — streams the live file's bytes as they are, unfiltered.
+ * The live file is the full, unfiltered record of the current session (llama.cpp
+ * reopens it in write mode on every start, so it holds only this run). The
+ * shards are a filtered copy of it, made by the parser, so they can only be
+ * missing lines if the parser dropped them. Comparing this raw file against the
+ * parser's output is how you check whether the parser is dropping lines from the
+ * current session. It is not the full ground truth across restarts — that lives
+ * in the shards.
+ */
+function handleRaw(res: http.ServerResponse, url: URL) {
+  const logBase = validLogBase(url.searchParams.get("name"));
+  if (!logBase) return sendError(res, 400, "missing or invalid name");
+
+  const live = resolveLiveFile();
+  if (live === null || path.basename(live) !== logBase) {
+    return sendError(res, 404, `no live file for log: ${logBase}`);
+  }
+
+  const st = fs.statSync(live);
+  res.writeHead(200, {
+    "content-type": "application/x-ndjson",
+    "content-length": st.size,
+    "content-disposition": `attachment; filename="${logBase}"`,
+  });
+  const fd = fs.openSync(live, "r");
+  try {
+    const buf = Buffer.alloc(st.size);
+    let got = 0;
+    while (got < st.size) {
+      const n = fs.readSync(fd, buf, got, st.size - got, got);
+      if (n === 0) break;
+      got += n;
+    }
+    res.end(buf.subarray(0, got));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function handleFile(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
   // The UI names a log by its base (not a shard); the reader stitches the
   // log's shards together in sequence order, so one call can cross
@@ -1029,6 +1070,8 @@ const server = http.createServer((req, res) => {
       return handleFile(req, res, url);
     case "/api/stream":
       return handleStream(req, res, url);
+    case "/api/raw":
+      return handleRaw(res, url);
     default:
       return serveDashboard(res, url.pathname);
   }
