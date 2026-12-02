@@ -9,7 +9,7 @@
 //
 // The backend module reads its config (SHARD_DIR) at import time, so we set
 // the env vars before the dynamic import and point it at a throwaway dir.
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -105,6 +105,86 @@ try {
   const r2 = readStitchedLines(SEG_DIR, "test.jsonl", 5, 10);
   ok(r2.lines.map((l) => l.msg).join(",") === "c1,c2", "the new lines are the only ones past line 5", r2.lines.map((l) => l.msg));
   ok(newSeg.name !== seg1Name && newSeg.name !== seg2Name, "new shard is a fresh sequence", newSeg.name);
+
+  console.log("feedLiveFile: truncated live file -> fresh capture");
+  // Pre-made shards for a *different* log base ("trunc.jsonl"), so the
+  // rotation engine's per-basename state is untouched by the test above. The
+  // live file holds entirely new lines that do NOT include the newest
+  // shard's last line ("tb2") — as if llama.cpp restarted and truncated the
+  // file with fopen "w".
+  const truncSeg1 = "trunc.jsonl.shard-00001_20260101T000000Z.jsonl";
+  const truncSeg2 = "trunc.jsonl.shard-00002_20260101T000001Z.jsonl";
+  const truncSeg1Lines = [
+    { type: "log", time: 1, level: "info", msg: "ta1" },
+    { type: "log", time: 2, level: "info", msg: "ta2" },
+    { type: "log", time: 3, level: "info", msg: "ta3" },
+  ];
+  const truncSeg2Lines = [
+    { type: "log", time: 4, level: "info", msg: "tb1" },
+    { type: "log", time: 5, level: "info", msg: "tb2" },
+  ];
+  writeFileSync(join(SEG_DIR, truncSeg1), toJsonl(truncSeg1Lines));
+  writeFileSync(join(SEG_DIR, truncSeg2), toJsonl(truncSeg2Lines));
+  const TRUNC_LIVE = join(LIVE_DIR, "trunc.jsonl");
+  const truncNewLines = [
+    { type: "log", time: 10, level: "info", msg: "tc1" },
+    { type: "log", time: 11, level: "info", msg: "tc2" },
+  ];
+  writeFileSync(TRUNC_LIVE, toJsonl(truncNewLines));
+  feedLiveFile(TRUNC_LIVE);
+  const truncAfter = listLogShards(SEG_DIR, "trunc.jsonl");
+  ok(truncAfter.length === 3, "one new shard for the fresh capture", truncAfter.map((s) => s.name));
+  ok(totalLinesInShards(SEG_DIR, "trunc.jsonl") === 7, "total is 7 (5 old + 2 new)", totalLinesInShards(SEG_DIR, "trunc.jsonl"));
+  const truncNew = truncAfter[truncAfter.length - 1];
+  const truncSeqs = truncAfter.map((s) => Number(s.name.match(/shard-(\d+)/)![1]));
+  ok(truncSeqs[truncSeqs.length - 1] > Math.max(...truncSeqs.slice(0, -1)), "new shard has a higher sequence than the old ones", truncNew.name);
+  ok(truncNew.name !== truncSeg1 && truncNew.name !== truncSeg2, "new shard is a fresh name (old ones untouched)", truncNew.name);
+  const truncRead = readStitchedLines(SEG_DIR, "trunc.jsonl", 5, 10);
+  ok(truncRead.lines.map((l) => l.msg).join(",") === "tc1,tc2", "the fresh lines are the only ones past the old 5", truncRead.lines.map((l) => l.msg));
+  // Old shards are byte-for-byte untouched.
+  ok(readFileSync(join(SEG_DIR, truncSeg1), "utf8") === toJsonl(truncSeg1Lines), "old shard 1 unchanged");
+  ok(readFileSync(join(SEG_DIR, truncSeg2), "utf8") === toJsonl(truncSeg2Lines), "old shard 2 unchanged");
+
+  console.log("feedLiveFile: empty live file with shards -> treated as fresh, nothing copied");
+  const EMPTY_LIVE = join(LIVE_DIR, "empty.jsonl");
+  writeFileSync(join(SEG_DIR, "empty.jsonl.shard-00001_20260101T000000Z.jsonl"), toJsonl([{ type: "log", time: 1, level: "info", msg: "e1" }]));
+  writeFileSync(EMPTY_LIVE, "");
+  feedLiveFile(EMPTY_LIVE);
+  ok(listLogShards(SEG_DIR, "empty.jsonl").length === 1, "no new shard for an empty live file", listLogShards(SEG_DIR, "empty.jsonl").map((s) => s.name));
+  ok(totalLinesInShards(SEG_DIR, "empty.jsonl") === 1, "total stays 1", totalLinesInShards(SEG_DIR, "empty.jsonl"));
+
+  console.log("feedLiveFile: live file still holds the last shard line -> resume, no duplicates");
+  // A third log base ("grew.jsonl") whose live file contains ALL the shard
+  // lines plus 2 new ones — the same session, the file only grew.
+  const grewSeg1 = "grew.jsonl.shard-00001_20260101T000000Z.jsonl";
+  const grewSeg2 = "grew.jsonl.shard-00002_20260101T000001Z.jsonl";
+  const grewSeg1Lines = [
+    { type: "log", time: 1, level: "info", msg: "ga1" },
+    { type: "log", time: 2, level: "info", msg: "ga2" },
+    { type: "log", time: 3, level: "info", msg: "ga3" },
+  ];
+  const grewSeg2Lines = [
+    { type: "log", time: 4, level: "info", msg: "gb1" },
+    { type: "log", time: 5, level: "info", msg: "gb2" },
+  ];
+  writeFileSync(join(SEG_DIR, grewSeg1), toJsonl(grewSeg1Lines));
+  writeFileSync(join(SEG_DIR, grewSeg2), toJsonl(grewSeg2Lines));
+  const GREW_LIVE = join(LIVE_DIR, "grew.jsonl");
+  const grewNewLines = [
+    { type: "log", time: 6, level: "info", msg: "gc1" },
+    { type: "log", time: 7, level: "info", msg: "gc2" },
+  ];
+  writeFileSync(GREW_LIVE, toJsonl(grewSeg1Lines) + toJsonl(grewSeg2Lines) + toJsonl(grewNewLines));
+  feedLiveFile(GREW_LIVE);
+  const grewAfter = listLogShards(SEG_DIR, "grew.jsonl");
+  ok(grewAfter.length === 3, "one new shard for the 2 new lines", grewAfter.map((s) => s.name));
+  ok(totalLinesInShards(SEG_DIR, "grew.jsonl") === 7, "total is 7 (5 old + 2 new), no duplicates", totalLinesInShards(SEG_DIR, "grew.jsonl"));
+  const grewNew = grewAfter[grewAfter.length - 1];
+  const grewSeqs = grewAfter.map((s) => Number(s.name.match(/shard-(\d+)/)![1]));
+  ok(grewSeqs[grewSeqs.length - 1] > Math.max(...grewSeqs.slice(0, -1)), "new shard has a higher sequence than the old ones", grewNew.name);
+  ok(grewNew.name !== grewSeg1 && grewNew.name !== grewSeg2, "new shard is a fresh name (old ones untouched)", grewNew.name);
+  const grewRead = readStitchedLines(SEG_DIR, "grew.jsonl", 5, 10);
+  ok(grewRead.lines.map((l) => l.msg).join(",") === "gc1,gc2", "the new lines are the only ones past line 5", grewRead.lines.map((l) => l.msg));
 } finally {
   rmSync(SEG_DIR, { recursive: true, force: true });
   rmSync(LIVE_DIR, { recursive: true, force: true });

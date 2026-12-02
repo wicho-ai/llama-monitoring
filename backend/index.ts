@@ -274,6 +274,62 @@ function appendLine(st: RotationState, line: Buffer): void {
 }
 
 /**
+ * The last complete line of a file (its bytes up to and including the final
+ * newline), or null if the file has no complete line. Reads only the tail
+ * (last `len` bytes) so it is cheap on large files. A shard holds only whole
+ * lines, so its last line is the most recently captured one.
+ */
+function lastCompleteLine(filePath: string, len = 1_000_000): Buffer | null {
+  let size: number;
+  try {
+    size = fs.statSync(filePath).size;
+  } catch {
+    return null;
+  }
+  if (size === 0) return null;
+  const start = Math.max(0, size - len);
+  const want = size - start;
+  const fd = fs.openSync(filePath, "r");
+  const buf = Buffer.alloc(want);
+  let got = 0;
+  while (got < want) {
+    const n = fs.readSync(fd, buf, got, want - got, start + got);
+    if (n === 0) break;
+    got += n;
+  }
+  fs.closeSync(fd);
+  const data = buf.subarray(0, got);
+  const lastNl = data.lastIndexOf(10);
+  if (lastNl === -1) return null;
+  const prevNl = data.lastIndexOf(10, lastNl - 1);
+  const lineStart = prevNl === -1 ? 0 : prevNl + 1;
+  return data.subarray(lineStart, lastNl + 1);
+}
+
+/** Read the last `len` bytes of a file (or the whole file if smaller), or null. */
+function readTail(filePath: string, len: number): Buffer | null {
+  let size: number;
+  try {
+    size = fs.statSync(filePath).size;
+  } catch {
+    return null;
+  }
+  if (size === 0) return null;
+  const start = Math.max(0, size - len);
+  const want = size - start;
+  const fd = fs.openSync(filePath, "r");
+  const buf = Buffer.alloc(want);
+  let got = 0;
+  while (got < want) {
+    const n = fs.readSync(fd, buf, got, want - got, start + got);
+    if (n === 0) break;
+    got += n;
+  }
+  fs.closeSync(fd);
+  return buf.subarray(0, got);
+}
+
+/**
  * Read new bytes from the live file (from the engine's own read position) and
  * feed them through the rotation engine. The live file is only ever read here;
  * it is never truncated or renamed. Returns the number of new bytes consumed.
@@ -284,12 +340,35 @@ export function feedLiveFile(livePath: string): number {
   let start: number;
   if (st === undefined) {
     // First time we see this live file. If shards for it already exist (a
-    // restart), resume from where they left off: seed the line counter with
-    // the lines already captured and seek the live file past them, so those
-    // lines are not copied into fresh shards again. With no prior shards
-    // (a brand-new file) this is zero, so the whole file is captured.
+    // restart), we must decide whether the live file is the same session we
+    // already captured or a fresh one: llama.cpp opens its log with fopen "w"
+    // on every start, so a restart truncates the file and rewrites it from
+    // the top. The tell is the last line of the newest shard — if it is
+    // still in the live file, the file only grew (same session): resume from
+    // where we left off, seeding the line counter with the lines already
+    // captured and seeking the live file past them so they are not copied
+    // again. If it is gone (or the file is empty), the file was truncated:
+    // start fresh — the line counter resets to zero and the whole live file
+    // is captured from the start, while the sequence keeps counting from the
+    // highest existing so the old shards are never overwritten. With no
+    // prior shards (a brand-new file) this is zero, so the whole file is
+    // captured.
     const existingLines = totalLinesInShards(SHARD_DIR, liveBase);
-    const liveOffset = existingLines === 0 ? 0 : byteOffsetAfterLine(livePath, existingLines);
+    let liveOffset = 0;
+    let totalLines = 0;
+    if (existingLines > 0) {
+      const newest = listLogShards(SHARD_DIR, liveBase);
+      const lastLine = newest.length > 0
+        ? lastCompleteLine(path.join(SHARD_DIR, newest[newest.length - 1].name))
+        : null;
+      const tail = readTail(livePath, 1_000_000);
+      const sameSession = lastLine !== null && tail !== null && tail.includes(lastLine);
+      if (sameSession) {
+        liveOffset = byteOffsetAfterLine(livePath, existingLines);
+        totalLines = existingLines;
+      }
+      // else: truncated/empty — liveOffset and totalLines stay zero (fresh).
+    }
     st = {
       liveBase,
       seq: nextSequence(SHARD_DIR),
@@ -297,7 +376,7 @@ export function feedLiveFile(livePath: string): number {
       bytes: 0,
       pending: Buffer.alloc(0),
       liveOffset,
-      totalLines: existingLines,
+      totalLines,
     };
     rotations.set(liveBase, st);
     start = liveOffset;
