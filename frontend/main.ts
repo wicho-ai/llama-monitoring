@@ -696,7 +696,6 @@ const $ = (id: string) => document.getElementById(id) as HTMLElement;
 let errorFilter: "all" | LogEvent["kind"] = "all";
 
 function renderStatus() {
-  const models = new Set<string>();
   const gpus = new Map<string, number>();
   let genSum = 0, genN = 0;
   let promptSum = 0, promptN = 0;
@@ -707,9 +706,6 @@ function renderStatus() {
 
   for (const ev of events()) {
     switch (ev.kind) {
-      case "model":
-        if (ev.name) models.add(ev.name);
-        break;
       case "memory":
         // Use the breakdown with the highest total self (model loaded), not
         // just the last one — a later breakdown may be from an unloaded state.
@@ -750,13 +746,6 @@ function renderStatus() {
     memUsed += row.self;
   }
 
-  // When a model filter is active, show that model's name (the spawn events
-  // that carry names are router-level and have no port, so they don't appear
-  // in the filtered events()).
-  const modelLabel = activePorts != null
-    ? (distinctModels().find((m) => m.ports.some((p) => activePorts!.has(p)))?.label ?? "—")
-    : (models.size ? `${models.size} — ${[...models].join(", ")}` : "—");
-  $("st-models").textContent = modelLabel;
   $("st-gpus").textContent = gpus.size
     ? [...gpus].map(([name, count]) => (count > 1 ? `${count} × ${name}` : name)).join(" · ")
     : "—";
