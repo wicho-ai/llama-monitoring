@@ -143,6 +143,11 @@ select {
 #page-requests {
   grid-template-rows: auto 1fr;
 }
+
+/* Logs page: the summary strip sizes to its content, the events list fills the rest. */
+#page-logs {
+  grid-template-rows: auto 1fr;
+}
 #page-requests .card.memory {
   align-self: stretch;
 }
@@ -323,6 +328,12 @@ table.req td.status.truncated { color: #f59e0b; }
   gap: 6px;
   text-transform: none;
   letter-spacing: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.filters::-webkit-scrollbar {
+  display: none;
 }
 
 button.filter {

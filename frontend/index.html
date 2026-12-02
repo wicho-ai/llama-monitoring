@@ -12,6 +12,8 @@
       <div class="filepick">
         <label for="file-select">log file</label>
         <select id="file-select"></select>
+        <label for="model-select">model</label>
+        <select id="model-select"></select>
       </div>
     </header>
 
@@ -27,11 +29,6 @@
         <div class="page" id="page-performance">
           <section class="card status" id="status-card">
             <div class="stat">
-              <div class="stat-label">uptime</div>
-              <div class="stat-value" id="st-uptime">—</div>
-              <div class="stat-sub">since instance start</div>
-            </div>
-            <div class="stat">
               <div class="stat-label">models</div>
               <div class="stat-value" id="st-models">—</div>
               <div class="stat-sub">in this file</div>
@@ -44,27 +41,32 @@
             <div class="stat">
               <div class="stat-label">gen</div>
               <div class="stat-value"><span id="st-gen">—</span> <small>t/s</small></div>
-              <div class="stat-sub">last timing line</div>
+              <div class="stat-sub">decoding, average</div>
             </div>
             <div class="stat">
               <div class="stat-label">prompt</div>
               <div class="stat-value"><span id="st-prompt">—</span> <small>t/s</small></div>
-              <div class="stat-sub">last timing line</div>
+              <div class="stat-sub">prefill, average</div>
             </div>
             <div class="stat">
               <div class="stat-label">draft acc</div>
               <div class="stat-value" id="st-draft">—</div>
-              <div class="stat-sub">last timing line</div>
+              <div class="stat-sub">average acceptance</div>
             </div>
             <div class="stat">
               <div class="stat-label">cache hit</div>
               <div class="stat-value" id="st-cache-hit">—</div>
-              <div class="stat-sub">restored / total</div>
+              <div class="stat-sub">restored / all checkpoints</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">cache miss</div>
+              <div class="stat-value" id="st-cache-miss">—</div>
+              <div class="stat-sub">created / all checkpoints</div>
             </div>
             <div class="stat">
               <div class="stat-label">mem used</div>
               <div class="stat-value" id="st-mem">—</div>
-              <div class="stat-sub">across devices</div>
+              <div class="stat-sub">peak, across devices</div>
             </div>
           </section>
 
@@ -115,24 +117,19 @@
               <div class="stat-sub" id="rs-total-sub">in this file</div>
             </div>
             <div class="stat">
-              <div class="stat-label">completed</div>
-              <div class="stat-value" id="rs-done">—</div>
-              <div class="stat-sub" id="rs-done-sub">finished</div>
-            </div>
-            <div class="stat">
               <div class="stat-label">prompt tok</div>
               <div class="stat-value" id="rs-prompt">—</div>
-              <div class="stat-sub">median per request</div>
+              <div class="stat-sub">median</div>
             </div>
             <div class="stat">
-              <div class="stat-label">prefill</div>
-              <div class="stat-value" id="rs-prefill">—</div>
-              <div class="stat-sub">median t/s</div>
+              <div class="stat-label">prompt</div>
+              <div class="stat-value"><span id="rs-prefill">—</span> <small>t/s</small></div>
+              <div class="stat-sub">prefill, median</div>
             </div>
             <div class="stat">
               <div class="stat-label">gen</div>
-              <div class="stat-value" id="rs-gen">—</div>
-              <div class="stat-sub">median t/s</div>
+              <div class="stat-value"><span id="rs-gen">—</span> <small>t/s</small></div>
+              <div class="stat-sub">decoding, median</div>
             </div>
             <div class="stat">
               <div class="stat-label">draft acc</div>
@@ -142,7 +139,7 @@
             <div class="stat">
               <div class="stat-label">total time</div>
               <div class="stat-value" id="rs-totaltime">—</div>
-              <div class="stat-sub">median per request</div>
+              <div class="stat-sub">median</div>
             </div>
             <div class="stat">
               <div class="stat-label">truncated</div>
@@ -173,6 +170,38 @@
 
         <!-- Logs page -->
         <div class="page" id="page-logs" hidden>
+          <section class="card status" id="log-summary">
+            <div class="stat">
+              <div class="stat-label">errors</div>
+              <div class="stat-value" id="ls-errors">—</div>
+              <div class="stat-sub">in this file</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">warnings</div>
+              <div class="stat-value" id="ls-warnings">—</div>
+              <div class="stat-sub">in this file</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">ooms</div>
+              <div class="stat-value" id="ls-ooms">—</div>
+              <div class="stat-sub">out of memory</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">model loads</div>
+              <div class="stat-value" id="ls-restarts">—</div>
+              <div class="stat-sub">spawned by router</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">cache hits</div>
+              <div class="stat-value" id="ls-cache">—</div>
+              <div class="stat-sub" id="ls-cache-sub">restored / created</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">total lines</div>
+              <div class="stat-value" id="ls-total">—</div>
+              <div class="stat-sub">in this file</div>
+            </div>
+          </section>
           <section class="card">
             <h2>
               events

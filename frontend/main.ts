@@ -33,6 +33,43 @@ let loadToken = 0; // guards against a slow load racing a newer one
 let dirty = false;
 let stream: EventSource | null = null;
 
+// Model filter: null = all models, otherwise the port of one model instance
+// (one port = one instance). Every metric reads state through events().
+let activePort: number | null = null;
+
+function events(): LogEvent[] {
+  return activePort == null ? state.events : state.events.filter((e) => e.port === activePort);
+}
+
+// The distinct model instances in the loaded file, mapped to their names when
+// a spawn/loaded line names them (otherwise just the port number).
+function distinctPorts(): { port: number; name?: string }[] {
+  const byPort = new Map<number, string>();
+  for (const ev of state.events) {
+    if (ev.kind !== "model" || (ev.action !== "spawn" && ev.action !== "loaded")) continue;
+    const port = ev.port ?? ev.portSpawn;
+    if (port == null) continue;
+    if (ev.name) byPort.set(port, ev.name);
+    else byPort.set(port, byPort.get(port) ?? "");
+  }
+  return [...byPort.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([port, name]) => ({ port, name: name || undefined }));
+}
+
+// Rebuild the model selector from the loaded file: "all models" first, then
+// one option per distinct port (model name when known, else the port).
+function populateModelSelect() {
+  const sel = $("model-select") as HTMLSelectElement;
+  sel.innerHTML =
+    `<option value="">all models</option>` +
+    distinctPorts()
+      .map((m) => `<option value="${m.port}">${m.name ?? `port ${m.port}`}</option>`)
+      .join("");
+  activePort = null;
+  sel.value = "";
+}
+
 // ---------------------------------------------------------------------------
 // API
 // ---------------------------------------------------------------------------
@@ -116,6 +153,7 @@ async function loadFile(name: string) {
   } finally {
     if (token === loadToken) {
       state.loading = false;
+      populateModelSelect();
       markDirty();
     }
   }
@@ -165,7 +203,7 @@ function fmtNum(n: number): string {
  * times. Missing values are null so the line has gaps rather than fake zeros.
  */
 function perfSeries(): { data: (number | null)[][]; points: number } {
-  const tps = state.events.filter(
+  const tps = events().filter(
     (e): e is Extract<LogEvent, { kind: "timing" }> => e.kind === "timing" && (e.genTps != null || e.promptTps != null)
   );
   if (tps.length === 0) return { data: [[0], [null], [null]], points: 0 };
@@ -202,7 +240,7 @@ function perfSeries(): { data: (number | null)[][]; points: number } {
  * checkpoints over time, binned to at most ~600 points.
  */
 function cacheSeries(): { data: (number | null)[][]; created: number; restored: number } {
-  const cps = state.events.filter((e) => e.kind === "checkpoint");
+  const cps = events().filter((e) => e.kind === "checkpoint");
   if (cps.length === 0) return { data: [[0], [null], [null]], created: 0, restored: 0 };
 
   const t0 = cps[0].time;
@@ -218,7 +256,8 @@ function cacheSeries(): { data: (number | null)[][]; created: number; restored: 
 
   for (let b = 0; b < N; b++) {
     const lo = t0 + b * binW;
-    const hi = t0 + (b + 1) * binW;
+    // Last bin is inclusive on the upper end so the final event (at t1) is counted.
+    const hi = b === N - 1 ? t1 + 1 : t0 + (b + 1) * binW;
     for (const ev of cps) {
       if (ev.time < lo) continue;
       if (ev.time >= hi) break;
@@ -238,7 +277,7 @@ function cacheSeries(): { data: (number | null)[][]; created: number; restored: 
  * to at most ~600 points. Also returns every prompt size seen, for the median.
  */
 function requestSeries(): { data: (number | null)[][]; total: number; promptTokens: number[] } {
-  const reqs = state.events.filter(
+  const reqs = events().filter(
     (e): e is Extract<LogEvent, { kind: "request" }> => e.kind === "request"
   );
   if (reqs.length === 0) return { data: [[0], [null], [null]], total: 0, promptTokens: [] };
@@ -300,14 +339,14 @@ type RequestRow = {
 };
 
 function requestRows(): RequestRow[] {
-  const events = state.events;
-  const N = events.length;
+  const evs = events();
+  const N = evs.length;
   const rows: RequestRow[] = [];
   let cur: RequestRow | null = null;
   let i = 0;
   let idx = 0;
   while (i < N) {
-    const ev = events[i];
+    const ev = evs[i];
     if (ev.kind === "request") {
       cur = {
         index: ++idx,
@@ -375,7 +414,7 @@ function requestSummary(rows: RequestRow[]): {
  * Also returns the latest value, the peak and the limit from the state lines.
  */
 function cacheStateSeries(): { data: (number | null)[][]; now?: number; peak?: number; limit?: number } {
-  const cs = state.events.filter(
+  const cs = events().filter(
     (e): e is Extract<LogEvent, { kind: "cacheState" }> => e.kind === "cacheState"
   );
   if (cs.length === 0) return { data: [[0], [null]] };
@@ -420,8 +459,9 @@ function median(nums: number[]): number | undefined {
 }
 
 function lastMemory(): MemoryBreakdown | undefined {
-  for (let i = state.events.length - 1; i >= 0; i--) {
-    const ev = state.events[i];
+  const evs = events();
+  for (let i = evs.length - 1; i >= 0; i--) {
+    const ev = evs[i];
     if (ev.kind === "memory") return ev.breakdown;
   }
   return undefined;
@@ -652,26 +692,30 @@ let errorFilter: "all" | LogEvent["kind"] = "all";
 function renderStatus() {
   const models = new Set<string>();
   const gpus = new Map<string, number>();
-  let genTps: number | undefined;
-  let promptTps: number | undefined;
-  let draft: number | undefined;
+  let genSum = 0, genN = 0;
+  let promptSum = 0, promptN = 0;
+  let draftSum = 0, draftN = 0;
   let cacheCreated = 0;
   let cacheRestored = 0;
-  let lastBreakdown: MemoryBreakdown | undefined;
+  let peakBreakdown: MemoryBreakdown | undefined;
 
-  for (const ev of state.events) {
+  for (const ev of events()) {
     switch (ev.kind) {
       case "model":
         if (ev.name) models.add(ev.name);
         break;
       case "memory":
-        // Only the latest breakdown matters (one per model load).
-        lastBreakdown = ev.breakdown;
+        // Use the breakdown with the highest total self (model loaded), not
+        // just the last one — a later breakdown may be from an unloaded state.
+        const total = ev.breakdown.rows.reduce((s, r) => s + r.self, 0);
+        if (!peakBreakdown || total > peakBreakdown.rows.reduce((s, r) => s + r.self, 0)) {
+          peakBreakdown = ev.breakdown;
+        }
         break;
       case "timing":
-        if (ev.genTps != null) genTps = ev.genTps;
-        if (ev.promptTps != null) promptTps = ev.promptTps;
-        if (ev.draftAcceptance != null) draft = ev.draftAcceptance;
+        if (ev.genTps != null) { genSum += ev.genTps; genN++; }
+        if (ev.promptTps != null) { promptSum += ev.promptTps; promptN++; }
+        if (ev.draftAcceptance != null) { draftSum += ev.draftAcceptance; draftN++; }
         break;
       case "checkpoint":
         if (ev.action === "created") cacheCreated++;
@@ -681,13 +725,17 @@ function renderStatus() {
         break;
     }
   }
+  const genTps = genN > 0 ? genSum / genN : undefined;
+  const promptTps = promptN > 0 ? promptSum / promptN : undefined;
+  const draft = draftN > 0 ? draftSum / draftN : undefined;
 
   const cacheTotal = cacheCreated + cacheRestored;
   const cacheHitRate = cacheTotal > 0 ? (cacheRestored / cacheTotal) * 100 : 0;
+  const cacheMissRate = cacheTotal > 0 ? (cacheCreated / cacheTotal) * 100 : 0;
 
-  // GPUS and mem used come from the latest breakdown only.
+  // GPUS and mem used come from the peak breakdown (model loaded).
   let memUsed = 0;
-  for (const row of lastBreakdown?.rows ?? []) {
+  for (const row of peakBreakdown?.rows ?? []) {
     if (row.kind === "device") {
       const name = row.description ?? row.name;
       gpus.set(name, (gpus.get(name) ?? 0) + 1);
@@ -696,11 +744,6 @@ function renderStatus() {
     memUsed += row.self;
   }
 
-  // Uptime is the current instance's age: the last event's `time` (ms since
-  // that instance started). The max across the file would instead show the
-  // longest past session, which is not what "since instance start" means.
-  const uptimeMs = state.events.length > 0 ? state.events[state.events.length - 1].time : 0;
-  $("st-uptime").textContent = state.file ? fmtUptime(uptimeMs) : "—";
   $("st-models").textContent = models.size ? `${models.size} — ${[...models].join(", ")}` : "—";
   $("st-gpus").textContent = gpus.size
     ? [...gpus].map(([name, count]) => (count > 1 ? `${count} × ${name}` : name)).join(" · ")
@@ -709,6 +752,7 @@ function renderStatus() {
   $("st-prompt").textContent = promptTps != null ? promptTps.toFixed(0) : "—";
   $("st-draft").textContent = draft != null ? (draft * 100).toFixed(1) + "%" : "—";
   $("st-cache-hit").textContent = cacheTotal > 0 ? cacheHitRate.toFixed(1) + "%" : "—";
+  $("st-cache-miss").textContent = cacheTotal > 0 ? cacheMissRate.toFixed(1) + "%" : "—";
   $("st-mem").textContent = memUsed > 0 ? fmtBytes(memUsed * 1024 * 1024) : "—";
 }
 
@@ -735,8 +779,8 @@ function render() {
   // Requests chart + meta.
   const reqs = requestSeries();
   if (charts[2]) charts[2].chart.setData(aligned(reqs.data));
-  const lcp = state.events.filter((e) => e.kind === "slotSelect" && e.by === "lcp").length;
-  const lru = state.events.filter((e) => e.kind === "slotSelect" && e.by === "lru").length;
+  const lcp = events().filter((e) => e.kind === "slotSelect" && e.by === "lcp").length;
+  const lru = events().filter((e) => e.kind === "slotSelect" && e.by === "lru").length;
   const reuseTotal = lcp + lru;
   const med = median(reqs.promptTokens);
   $("requests-meta").textContent =
@@ -782,6 +826,9 @@ function render() {
 
   // Errors / warnings.
   renderIssues();
+
+  // Logs summary strip.
+  renderLogSummary();
 }
 
 const KIND_ORDER: LogEvent["kind"][] = [
@@ -822,13 +869,11 @@ function renderIssues() {
   const all = issues();
   const filtered = errorFilter === "all" ? all : all.filter((i) => i.kind === errorFilter);
 
-  // Filter buttons with counts.
-  const counts: Record<string, number> = { all: all.length };
-  for (const i of all) counts[i.kind] = (counts[i.kind] ?? 0) + 1;
+  // Filter buttons (counts now live in the summary strip above).
   for (const kind of ["all", ...KIND_ORDER] as const) {
     const btn = document.getElementById(`f-${kind}`);
     if (btn) {
-      btn.textContent = `${kind === "all" ? "all" : KIND_LABEL[kind]} (${counts[kind] ?? 0})`;
+      btn.textContent = kind === "all" ? "all" : KIND_LABEL[kind];
       btn.classList.toggle("active", errorFilter === kind);
     }
   }
@@ -904,22 +949,67 @@ function renderRequestTable() {
 function renderRequestSummary(s: ReturnType<typeof requestSummary> | null) {
   const set = (id: string, v: string) => { $(id).textContent = v; };
   if (!s) {
-    for (const id of ["rs-total", "rs-done", "rs-prompt", "rs-prefill", "rs-gen", "rs-draft", "rs-totaltime", "rs-trunc"])
+    for (const id of ["rs-total", "rs-prompt", "rs-prefill", "rs-gen", "rs-draft", "rs-totaltime", "rs-trunc"])
       set(id, "—");
     set("rs-total-sub", "in this file");
-    set("rs-done-sub", "finished");
     return;
   }
   set("rs-total", fmtNum(s.total));
-  set("rs-total-sub", "in this file");
-  set("rs-done", fmtNum(s.done));
-  set("rs-done-sub", `${s.total > 0 ? Math.round((s.done / s.total) * 100) : 0}% of all`);
+  const donePct = s.total > 0 ? Math.round((s.done / s.total) * 100) : 0;
+  const parts = [`${fmtNum(s.done)} finished`];
+  if (s.truncated > 0) parts.push(`${fmtNum(s.truncated)} truncated`);
+  set("rs-total-sub", parts.join(" · "));
   set("rs-prompt", s.promptMedian != null ? fmtNum(Math.round(s.promptMedian)) : "—");
   set("rs-prefill", s.prefillMedian != null ? fmtNum(Math.round(s.prefillMedian)) : "—");
   set("rs-gen", s.genMedian != null ? s.genMedian.toFixed(1) : "—");
   set("rs-draft", s.draftMedian != null ? (s.draftMedian * 100).toFixed(0) + "%" : "—");
   set("rs-totaltime", s.totalMedian != null ? fmtNum(Math.round(s.totalMedian / 1000)) + "s" : "—");
   set("rs-trunc", s.truncated > 0 ? fmtNum(s.truncated) : "0");
+}
+
+function renderLogSummary() {
+  const set = (id: string, v: string) => { $(id).textContent = v; };
+  if (state.file == null) {
+    for (const id of ["ls-errors", "ls-warnings", "ls-ooms", "ls-restarts", "ls-cache", "ls-total"])
+      set(id, "—");
+    $("ls-cache-sub").textContent = "restored / all checkpoints";
+    return;
+  }
+  const evs = events();
+
+  let errors = 0;
+  let warnings = 0;
+  let ooms = 0;
+  let restarts = 0;
+  let cacheCreated = 0;
+  let cacheRestored = 0;
+  let requests = 0;
+  for (const ev of evs) {
+    if (ev.kind === "error") {
+      errors++;
+      if (ev.category === "oom") ooms++;
+    } else if (ev.kind === "warning") {
+      warnings++;
+      if (ev.category === "oom") ooms++;
+    } else if (ev.kind === "model" && ev.action === "spawn") {
+      restarts++;
+    } else if (ev.kind === "checkpoint") {
+      if (ev.action === "created") cacheCreated++;
+      else cacheRestored++;
+    } else if (ev.kind === "request") {
+      requests++;
+    }
+  }
+  const cacheTotal = cacheCreated + cacheRestored;
+  set("ls-errors", fmtNum(errors));
+  set("ls-warnings", fmtNum(warnings));
+  set("ls-ooms", fmtNum(ooms));
+  set("ls-restarts", fmtNum(restarts));
+  set("ls-cache", cacheRestored > 0 ? fmtNum(cacheRestored) : "—");
+  $("ls-cache-sub").textContent = cacheTotal > 0
+    ? `restored / ${fmtNum(cacheTotal)} checkpoints`
+    : "restored / all checkpoints";
+  set("ls-total", fmtNum(evs.length));
 }
 
 function escapeHtml(s: string): string {
@@ -940,6 +1030,12 @@ async function init() {
   const sel = $("file-select") as HTMLSelectElement;
   sel.addEventListener("change", () => {
     if (sel.value) loadFile(sel.value);
+  });
+
+  const modelSel = $("model-select") as HTMLSelectElement;
+  modelSel.addEventListener("change", () => {
+    activePort = modelSel.value ? Number(modelSel.value) : null;
+    markDirty();
   });
 
   for (const kind of ["all", ...KIND_ORDER] as const) {
