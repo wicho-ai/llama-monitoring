@@ -17,15 +17,15 @@
 
     <div class="layout">
       <nav class="sidebar">
-        <button class="nav-item active" data-page="performance">Performance</button>
+        <button class="nav-item active" data-page="live">Models</button>
+        <button class="nav-item" data-page="performance">Performance</button>
         <button class="nav-item" data-page="requests">Requests</button>
         <button class="nav-item" data-page="logs">Logs</button>
-        <button class="nav-item" data-page="live">Live</button>
       </nav>
 
       <main id="app">
         <!-- Performance page -->
-        <div class="page" id="page-performance">
+        <div class="page" id="page-performance" hidden>
           <section class="card status" id="status-card">
             <div class="stat">
               <div class="stat-label">gpus</div>
@@ -221,8 +221,8 @@
           </section>
         </div>
 
-        <!-- Live page -->
-        <div class="page" id="page-live" hidden>
+        <!-- Models page (default tab) -->
+        <div class="page" id="page-live">
           <section class="card" id="live-offline" hidden>
             <div class="empty" id="live-offline-msg">router not configured</div>
           </section>
@@ -248,6 +248,14 @@
               <div class="stat-value" id="lv-failed">—</div>
               <div class="stat-sub">exited</div>
             </div>
+          </section>
+
+          <!-- Server setup: the global flags every model inherits, plus the
+               checks that decide whether the log is parseable. -->
+          <section class="card" id="live-setup" hidden>
+            <h2>server setup <span class="meta" id="live-setup-meta">—</span></h2>
+            <div id="live-setup-body"></div>
+            <div id="live-setup-args"></div>
           </section>
 
           <section class="card memory">

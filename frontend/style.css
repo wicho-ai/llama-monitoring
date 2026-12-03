@@ -10,6 +10,11 @@
   --amber: #f59e0b;
   --red: #f87171;
   --green: #4ade80;
+  /* Left column width for the server setup card: the label/flag column. The
+     setup labels and the arg flags share it so their values line up on the
+     same vertical. Sized to the longest flag (18 chars, e.g. --image-min-tokens)
+     so no flag wraps. */
+  --label-col: 130px;
 }
 
 * {
@@ -211,8 +216,9 @@ select {
   text-transform: uppercase;
   letter-spacing: 0.06em;
   display: flex;
-  align-items: center;
-  gap: 10px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
 }
 
 .meta {
@@ -221,6 +227,8 @@ select {
   font-weight: 400;
   color: var(--text);
   font-size: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* Status card */
@@ -282,6 +290,11 @@ select {
 
 /* Fleet table: colour the status cell, flag the failed row. */
 table.live td.status {
+  /* The base .status rule (the stat-strip cards) sets display:grid, which
+     would turn this table cell into a grid container and break the table's
+     column layout — the cell stops occupying its own column and every column
+     after it shifts left. Keep it a normal table cell. */
+  display: table-cell;
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -342,6 +355,189 @@ table.mem tr:last-child td {
   color: var(--muted);
   font-size: 12px;
   padding: 14px 0;
+}
+
+/* Per-model startup args: the whole fleet row is tappable and reveals the
+   args (binary + flags) and preset in a detail row. The expand indicator
+   sits in the model column so it's visible without scrolling. */
+tr.lv-has-args {
+  cursor: pointer;
+}
+tr.lv-has-args:hover td,
+tr.lv-has-args:focus-visible td {
+  background: var(--panel-2);
+}
+tr.lv-has-args:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.lv-model-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.lv-expand {
+  flex-shrink: 0;
+  color: var(--accent);
+  font-size: 11px;
+  width: 12px;
+}
+.lv-model-id {
+  word-break: break-all;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The detail row's cell carries its own class so this rule beats the general
+   table-cell rule. The roomier padding keeps the arg list clear of the row
+   edges and visually distinct from the data rows above it. */
+.lv-args-row .lv-args-cell {
+  background: var(--panel-2);
+  padding: 10px 12px;
+}
+.lv-args-row .lv-args-cell .lv-args-list {
+  margin-top: 0;
+}
+
+/* The preset is a small collapsible above the arg list, so the per-arg lines
+   stay the focus. */
+.lv-args-preset {
+  margin-bottom: 10px;
+  font-size: 11px;
+}
+.lv-args-preset summary {
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 6px 0;
+}
+.lv-args-preset-body {
+  margin: 6px 0 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 160px;
+  overflow: auto;
+}
+
+/* The arg list inside the server setup card sits right after the check
+   lines; a small top margin separates it from them. */
+#live-setup-args .lv-args-list {
+  margin-top: 4px;
+}
+
+/* One line per startup arg: the flag on the left, its value on the right.
+   The binary path sits alone at the top in a dimmer style. */
+.lv-args-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.lv-arg-line {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 0;
+  border-radius: 3px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.lv-arg-flag {
+  color: var(--accent);
+  flex-shrink: 0;
+  /* Fixed width (not min-width) so every value starts on the same vertical,
+     regardless of how long the flag is. */
+  width: var(--label-col);
+}
+.lv-arg-line:hover {
+  background: var(--panel);
+}
+.lv-arg-value {
+  color: var(--text);
+  word-break: break-word;
+}
+.lv-arg-on {
+  color: var(--green);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.lv-arg-binary {
+  margin-bottom: 4px;
+}
+.lv-arg-binary .lv-arg-flag {
+  color: var(--muted);
+  word-break: break-all;
+}
+.lv-arg-positional .lv-arg-flag {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Two labelled groups inside the per-row expand: "server-wide" and
+   "this model". */
+.lv-arg-group {
+  margin-bottom: 10px;
+}
+.lv-arg-group:last-child {
+  margin-bottom: 0;
+}
+.lv-arg-group-label {
+  color: var(--muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 4px;
+}
+
+/* Log setup check: one line per check, green when the setup is right,
+   amber with a note when it isn't. */
+.lv-setup-line {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+.lv-setup-line:last-child {
+  border-bottom: none;
+}
+.lv-setup-label {
+  width: var(--label-col);
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.lv-setup-value {
+  font-variant-numeric: tabular-nums;
+}
+.lv-setup-mark {
+  flex-shrink: 0;
+  font-weight: 600;
+}
+.lv-setup-line.ok .lv-setup-mark {
+  color: var(--green);
+}
+.lv-setup-line.warn .lv-setup-mark {
+  color: var(--amber);
+}
+.lv-setup-line.warn .lv-setup-value {
+  color: var(--amber);
+}
+.lv-setup-note {
+  color: var(--muted);
+  font-size: 12px;
 }
 
 /* "start of log" marker, shown when the oldest entries are reached */
@@ -630,11 +826,15 @@ button.filter:disabled {
     grid-template-columns: repeat(2, 1fr);
   }
 
+  /* On a phone the table is wider than the card (the params number and the
+     failed-status text are too wide to fit). Rather than cramming the columns,
+     let the table keep a comfortable width and scroll the card sideways. */
   .card.memory {
     overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
   }
-
-  table.mem {
+  table.mem.live {
     min-width: 560px;
   }
+
 }

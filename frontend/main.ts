@@ -1125,7 +1125,13 @@ function markDirty() {
 
 type LiveModel = {
   id: string;
-  status?: { value?: string; failed?: boolean; exit_code?: number };
+  status?: {
+    value?: string;
+    failed?: boolean;
+    exit_code?: number;
+    args?: string[];
+    preset?: string;
+  };
   architecture?: { input_modalities?: string[]; output_modalities?: string[] };
   meta?: { n_params?: number; size?: number; ftype?: string; n_ctx?: number };
 };
@@ -1143,6 +1149,9 @@ const liveState = {
   models: [] as LiveModel[],
   detail: new Map<string, LiveDetail>(),
   error: null as string | null,
+  // Model ids whose args detail row is expanded. Kept across re-renders so
+  // the 5s metrics refresh doesn't collapse a row the user opened.
+  openArgs: new Set<string>(),
 };
 
 // The proxy answers 503 {error:"not configured"} when --llama-server is unset
@@ -1329,10 +1338,183 @@ function stopLivePolling() {
   closeLiveSource();
 }
 
+// Split the raw argv into readable entries. The first token is the binary
+// path; the rest are flags, each optionally followed by a value (a value is
+// any next token that doesn't start with "-"). Bare switches (like
+// --log-jsonl) have no value.
+type ArgEntry = { flag: string; value: string | null; kind: "binary" | "flag" | "positional" };
+
+// The router hands back one flat argv per model, but llama.cpp splits it into
+// two layers: settings that are global to the whole server (every model
+// inherits them) and settings that are configurable per model (from the
+// preset). We classify each flag so the UI can show the two groups separately.
+//
+// Global / server-level: host, port, the logging flags, metrics, image
+// tokens, slots, and the hardware layout (GPU offload, threads, tensor split).
+// These are identical across the fleet because they come from one shared
+// preset.
+const GLOBAL_ARG_FLAGS = new Set([
+  "--host",
+  "--port",
+  "--log-jsonl",
+  "--log-verbosity",
+  "--log-colors",
+  "--metrics",
+  "--image-min-tokens",
+  "--slots",
+  "--n-gpu-layers",
+  "--threads",
+  "--tensor-split",
+]);
+
+// Per-model: the model identity (router-owned) plus the preset settings that
+// can differ between models. Anything not in either set is treated as
+// per-model, so a flag added to the preset later still shows up.
+const MODEL_ARG_FLAGS = new Set([
+  "--hf-repo",
+  "--alias",
+  "--ctx-size",
+  "--cache-type-k",
+  "--cache-type-v",
+  "--flash-attn",
+  "--parallel",
+  "--temperature",
+  "--spec-type",
+  "--spec-draft-n-max",
+]);
+
+function parseArgsEntries(args: string[]): ArgEntry[] {
+  const [bin, ...rest] = args;
+  const entries: ArgEntry[] = [];
+  if (bin) entries.push({ flag: bin, value: null, kind: "binary" });
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a.startsWith("-")) {
+      const next = rest[i + 1];
+      if (next != null && !next.startsWith("-")) {
+        entries.push({ flag: a, value: next, kind: "flag" });
+        i++;
+      } else {
+        entries.push({ flag: a, value: null, kind: "flag" });
+      }
+    } else {
+      // A bare positional (e.g. the "serve" subcommand) — its own line, no value.
+      entries.push({ flag: a, value: null, kind: "positional" });
+    }
+  }
+  return entries;
+}
+
+/** Map flag -> value (or true for a bare switch), from the raw argv. */
+function argFlagMap(args: string[]): Map<string, string | true> {
+  const flags = new Map<string, string | true>();
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (!a.startsWith("-")) continue;
+    const next = args[i + 1];
+    if (next != null && !next.startsWith("-")) {
+      flags.set(a, next);
+      i++;
+    } else {
+      flags.set(a, true);
+    }
+  }
+  return flags;
+}
+
+/** One flag as a line: flag on the left, value (or "on") on the right. */
+function argLine(e: ArgEntry): string {
+  const val = e.value != null
+    ? `<span class="lv-arg-value">${escapeHtml(e.value)}</span>`
+    : `<span class="lv-arg-on">on</span>`;
+  return `<div class="lv-arg-line"><span class="lv-arg-flag">${escapeHtml(e.flag)}</span>${val}</div>`;
+}
+
+/**
+ * Render the args as a flat list, optionally filtered to one layer. The
+ * binary path and the "serve" subcommand are omitted — they're the same for
+ * every model and add nothing here. `layer` picks which flags to show:
+ * "global" for the server-wide flags (used by the server setup card) and
+ * "model" for the per-model config (used by the per-row expand).
+ */
+function renderArgList(args: string[], layer: "global" | "model"): string {
+  const entries = parseArgsEntries(args).filter((e) => e.kind === "flag");
+  const lines = entries
+    .filter((e) => (layer === "global" ? GLOBAL_ARG_FLAGS.has(e.flag) : !GLOBAL_ARG_FLAGS.has(e.flag)))
+    .map(argLine)
+    .join("");
+  return `<div class="lv-args-list">${lines}</div>`;
+}
+
+// The startup args are one shared preset across the whole fleet (only
+// --alias/--hf-repo/--port differ per model), so the log setup is checked
+// off a single model: the loaded one, else the first with args.
+function liveSetupSource(): LiveModel | null {
+  const withArgs = liveState.models.filter((m) => (m.status?.args?.length ?? 0) > 0);
+  if (withArgs.length === 0) return null;
+  return withArgs.find((m) => m.status?.value === "loaded") ?? withArgs[0];
+}
+
+/** One check line: ok (green ✓) or warn (amber !), plus a note on warn. */
+function setupLine(ok: boolean, label: string, value: string, warnNote: string): string {
+  return `<div class="lv-setup-line ${ok ? "ok" : "warn"}">
+    <span class="lv-setup-label">${escapeHtml(label)}</span>
+    <span class="lv-setup-value">${escapeHtml(value)}</span>
+    ${ok ? `<span class="lv-setup-mark">✓</span>` : `<span class="lv-setup-mark">!</span><span class="lv-setup-note">${escapeHtml(warnNote)}</span>`}
+  </div>`;
+}
+
+function renderLiveSetup() {
+  const card = $("live-setup");
+  const body = $("live-setup-body");
+  const argsBox = $("live-setup-args");
+  const src = liveSetupSource();
+  if (!src) {
+    card.hidden = true;
+    return;
+  }
+  card.hidden = false;
+  const args = src.status!.args!;
+  const flags = argFlagMap(args);
+  const jsonl = flags.has("--log-jsonl");
+  const verbosity = flags.get("--log-verbosity");
+  const metrics = flags.has("--metrics");
+  // These settings are global to the whole server — every model inherits them
+  // from the one shared preset — so the card is labelled as such and never
+  // points at a single model.
+  const n = liveState.models.length;
+  $("live-setup-meta").textContent = `shared preset · ${n} model${n === 1 ? "" : "s"}`;
+  body.innerHTML =
+    setupLine(
+      jsonl,
+      "log format",
+      jsonl ? "JSONL" : "plain text",
+      jsonl ? "" : "log-jsonl is off — the log file won't parse",
+    ) +
+    setupLine(
+      verbosity != null,
+      "log level",
+      verbosity != null && verbosity !== true ? String(verbosity) : "default",
+      "log-verbosity is not set — level is the llama.cpp default",
+    ) +
+    setupLine(
+      metrics,
+      "metrics",
+      metrics ? "on" : "off",
+      "metrics is off — the per-model numbers won't update",
+    );
+  // The full server-wide flag list, collapsed, for reference.
+  argsBox.innerHTML =
+    `<details class="lv-args-preset"><summary>server-wide flags</summary>` +
+    `${renderArgList(args, "global")}` +
+    `</details>`;
+}
+
 function renderLive() {
   const offline = $("live-offline");
   const summary = $("live-summary");
   const fleetCard = $("live-fleet-body").closest("section") as HTMLElement;
+  const setupCard = $("live-setup");
   const modelsWrap = $("live-models");
 
   if (liveState.error) {
@@ -1340,12 +1522,14 @@ function renderLive() {
     offline.hidden = false;
     summary.hidden = true;
     fleetCard.hidden = true;
+    setupCard.hidden = true;
     modelsWrap.innerHTML = "";
     return;
   }
   offline.hidden = true;
   summary.hidden = false;
   fleetCard.hidden = false;
+  renderLiveSetup();
 
   const models = liveState.models;
   const loaded = models.filter((m) => m.status?.value === "loaded").length;
@@ -1369,15 +1553,39 @@ function renderLive() {
         const label = failed
           ? `failed${m.status?.exit_code != null ? ` (exit ${m.status.exit_code})` : ""}`
           : value;
-        return `<tr${failed ? ' class="failed"' : ""}>
-          <td>${escapeHtml(m.id)}</td>
+        const args = m.status?.args ?? [];
+        const open = liveState.openArgs.has(m.id);
+        // The per-row expand shows only this model's own config. The
+        // server-wide flags are identical for every model and live in the
+        // "server setup" card, so they aren't repeated here.
+        const hasArgs = args.length > 0;
+        const perModelArgs = hasArgs
+          ? renderArgList(args, "model")
+          : "";
+        // The whole row is tappable to expand the args, so the indicator lives
+        // in the first (model) column where it's visible without scrolling.
+        const expandIcon = hasArgs
+          ? `<span class="lv-expand" aria-hidden="true">${open ? "▾" : "▸"}</span>`
+          : "";
+        const detailRow = hasArgs
+          ? `<tr class="lv-args-row"${open ? "" : " hidden"}>
+              <td class="lv-args-cell" colspan="7">
+                <div class="lv-args">
+                  ${perModelArgs}
+                </div>
+              </td>
+            </tr>`
+          : "";
+        const rowCls = [failed ? "failed" : "", hasArgs ? "lv-has-args" : ""].filter(Boolean).join(" ");
+        return `<tr${rowCls ? ` class="${rowCls}"` : ""} data-model="${escapeHtml(m.id)}" ${hasArgs ? 'tabindex="0" role="button" aria-expanded="' + open + '"' : ""}>
+          <td class="lv-model-cell">${expandIcon}<span class="lv-model-id">${escapeHtml(m.id)}</span></td>
           <td class="status ${cls}">${label}</td>
           <td>${m.architecture?.input_modalities?.join(", ") ?? "—"}</td>
           <td>${m.architecture?.output_modalities?.join(", ") ?? "—"}</td>
           <td class="num">${m.meta?.n_params != null ? fmtNum(m.meta.n_params) : "—"}</td>
           <td class="num">${m.meta?.size != null ? fmtBytes(m.meta.size) : "—"}</td>
           <td class="num">${m.meta?.n_ctx != null ? fmtNum(m.meta.n_ctx) : "—"}</td>
-        </tr>`;
+        </tr>${detailRow}`;
       })
       .join("");
   }
@@ -1454,9 +1662,36 @@ async function init() {
     });
   });
 
+  // The whole fleet row is the expand/collapse target (so it works without
+  // scrolling to a last column). The table is re-rendered every 5s, so the
+  // handler is delegated on the table body, which persists across re-renders.
+  $("live-fleet-body").addEventListener("click", (e) => {
+    const row = (e.target as HTMLElement).closest<HTMLElement>("tr.lv-has-args");
+    if (!row) return;
+    const id = row.dataset.model!;
+    if (liveState.openArgs.has(id)) liveState.openArgs.delete(id);
+    else liveState.openArgs.add(id);
+    renderLive();
+  });
+  // Keyboard: Enter/Space on a focused row toggles it too.
+  $("live-fleet-body").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const row = (e.target as HTMLElement).closest<HTMLElement>("tr.lv-has-args");
+    if (!row) return;
+    e.preventDefault();
+    const id = row.dataset.model!;
+    if (liveState.openArgs.has(id)) liveState.openArgs.delete(id);
+    else liveState.openArgs.add(id);
+    renderLive();
+  });
+
   makeCharts();
   resizeCharts();
   window.addEventListener("resize", resizeCharts);
+
+  // The Models page is the default tab, so start its router polling on load.
+  // (Switching away from it stops the polling, as before.)
+  startLivePolling();
 
   try {
     state.files = await apiFiles();
