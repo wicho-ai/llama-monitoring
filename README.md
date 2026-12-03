@@ -56,6 +56,13 @@ Arguments after `npm start --` reach the server; `npm start -- --help` lists the
 - `--shard-dir <dir>` — where rotated shards go (env `SHARD_DIR`, default `~/.llama-monitoring/shards/<log dir>`)
 - `--shard-max-bytes <n>` — cap per shard, minimum 1 KB (env `SHARD_MAX_BYTES`, default 32 MB)
 - `--dist-dir <dir>` — folder with the built dashboard (env `DIST_DIR`, default `./dist`)
+- `--llama-server <url>` — base URL of the llama.cpp router, e.g. `http://192.168.1.76:9931`; the Models page reads its live models and metrics through it (env `LLAMA_SERVER`, default: disabled)
+
+To fill in the Models page, pass the router's address alongside the log file:
+
+```
+npm start -- --llama-log-file /path/to/llama.log.jsonl --llama-server http://192.168.1.76:9931
+```
 
 The server never modifies the live log file. Instead it copies complete lines into capped **shard** files under the shard directory, and the dashboard reads only those shards, stitched into one continuous view. When the live file rotates, the shards keep the full history.
 
