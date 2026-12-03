@@ -6,9 +6,11 @@
 // where the inner object carries its own {type, time, level, msg}. We unwrap
 // that so classification works on the real message.
 //
-// `time` is milliseconds since that server instance started, so it is only
-// comparable within a single file. parse() therefore returns the time it saw;
-// callers anchor each file to its own start.
+// llama writes `time` as microseconds since that server process started (the
+// router and each model instance have their own clocks). parse() divides it by
+// 1000 and returns milliseconds, keeping fractions. Times are only comparable
+// within one process's lines; callers anchor each file to its own start.
+// Durations inside message text ("eval time = ... ms") are already ms.
 
 export type MemoryRow = {
   kind: "device" | "host" | string;
@@ -263,7 +265,9 @@ export function parse(line: string): LogEvent | null {
   const unwrapped = unwrap(parsed);
   if (!unwrapped) return null;
   const { inner, port } = unwrapped;
-  const time = inner.time ?? parsed.time ?? 0;
+  // llama writes microseconds; convert once here so every event carries
+  // milliseconds (fractions kept, not rounded).
+  const time = (inner.time ?? parsed.time ?? 0) / 1000;
   const level = inner.level ?? parsed.level ?? "info";
   const msg = typeof inner.msg === "string" ? inner.msg : "";
   const raw = line;

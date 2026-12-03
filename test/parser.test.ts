@@ -198,6 +198,43 @@ ok(find((l) => /proxying request to model/.test(l)) != null && parse(find((l) =>
 ok(find((l) => /queued at position/.test(l)) != null && parse(find((l) => /queued at position/.test(l))!) === null, "queued -> null");
 ok(find((l) => /mtmd_model_loader: n_tensors/.test(l)) != null && parse(find((l) => /mtmd_model_loader: n_tensors/.test(l))!) === null, "mtmd loader -> null");
 
+// 15b. Timestamps: llama writes `time` in microseconds since the process
+// started; parse() must return milliseconds. Lines are verbatim from the
+// 2026-12-03 log, which started at 18:12:30 and was last written at 18:34:21
+// (21 min 51 s). Before the conversion these events carried the raw values
+// (82,723 and 727,048,496), which made the dashboard show times 1000x too large.
+console.log("time: microseconds -> milliseconds");
+{
+  const tsLines = readFileSync(join(HERE, "fixtures", "timestamps-20261203.jsonl"), "utf8")
+    .split("\n")
+    .filter((l) => l.trim());
+  const near = (a: number | undefined, b: number, tol: number) => a != null && Math.abs(a - b) <= tol;
+
+  // First line of the file: the router starting up, 82,723 µs in.
+  const first = parse(tsLines[0]);
+  ok(first?.kind === "startup", "first line -> startup", first?.kind);
+  ok(near(first?.time, 82.7, 0.1), "first event time ~82.7 ms (not 82,723)", first?.time);
+
+  // Last line: the outer router time covers the whole file. It parses to no
+  // event (an idle notice), so check the raw value against the file's span.
+  const lastRaw = JSON.parse(tsLines[tsLines.length - 1]).time as number;
+  const spanMs = lastRaw / 1000;
+  const wallSpanMs = (21 * 60 + 51) * 1000; // 18:12:30 -> 18:34:21
+  ok(near(spanMs, 1_311_064, 1), "last outer time / 1000 ~1,311,064 ms", spanMs);
+  ok(near(spanMs, wallSpanMs, 5000), "matches 21m51s of wall time within 5 s", { spanMs, wallSpanMs });
+  ok(!near(lastRaw, wallSpanMs, 5000 * 1000) && near(lastRaw / 1000, wallSpanMs, 5000), "raw time is µs, not ms", lastRaw);
+
+  // A router-wrapped instance line: the event uses the inner (instance) time.
+  const releaseLine = tsLines.find((l) => /slot {6}release:/.test(l));
+  const release = releaseLine ? parse(releaseLine) : null;
+  ok(release != null, "wrapped release line parses to an event", release?.kind);
+  ok(near(release?.time, 727_048.496, 0.01), "wrapped event time ~727,048 ms (~12m07s), not 727,048,496", release?.time);
+
+  // Every event from this file must fall inside the file's 21m51s span.
+  const times = tsLines.map((l) => parse(l)?.time).filter((t): t is number => t != null);
+  ok(times.length >= 5 && times.every((t) => t >= 0 && t <= wallSpanMs + 5000), "all event times within the file's span", times);
+}
+
 // 16. parseFile aggregate over the fixture: assert the exact, stable numbers.
 console.log("\nparseFile: aggregate (fixture)");
 const stats = parseFile(allLines);

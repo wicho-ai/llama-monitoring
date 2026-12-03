@@ -1,0 +1,7 @@
+{"type":"log","time":82723,"level":"info","msg":"srv  llama_server: initializing ...\n"}
+{"type":"log","time":1305198386,"level":"none","msg":"[54479] {\"type\":\"log\",\"time\":721175926,\"level\":\"info\",\"msg\":\"slot print_timing: id  0 | task 1696 | n_gen =    830, tg =  91.79 t/s, tg_3s =  89.83 t/s\\n\"}\r\n"}
+{"type":"log","time":1311064354,"level":"none","msg":"[54479] {\"type\":\"log\",\"time\":727048358,\"level\":\"info\",\"msg\":\"slot print_timing: id  0 | task 1696 | prompt eval time =     904.20 ms /  1608 tokens (    0.56 ms per token,  1778.37 tokens per second)\\n\"}\r\n"}
+{"type":"log","time":1311064362,"level":"none","msg":"[54479] {\"type\":\"log\",\"time\":727048369,\"level\":\"info\",\"msg\":\"slot print_timing: id  0 | task 1696 |        eval time =   14903.45 ms /  1308 tokens (   11.40 ms per token,    87.70 tokens per second)\\n\"}\r\n"}
+{"type":"log","time":1311064363,"level":"none","msg":"[54479] {\"type\":\"log\",\"time\":727048370,\"level\":\"info\",\"msg\":\"slot print_timing: id  0 | task 1696 |       total time =   15807.65 ms /  2916 tokens\\n\"}\r\n"}
+{"type":"log","time":1311064373,"level":"none","msg":"[54479] {\"type\":\"log\",\"time\":727048496,\"level\":\"info\",\"msg\":\"slot      release: id  0 | task 1696 | stop processing: n_tokens = 2915, truncated = 0\\n\"}\r\n"}
+{"type":"log","time":1311064374,"level":"none","msg":"[54479] {\"type\":\"log\",\"time\":727054642,\"level\":\"info\",\"msg\":\"srv  update_slots: all slots are idle\\n\"}\r\n"}
