@@ -302,6 +302,22 @@ table.mem tr:last-child td {
   padding: 14px 0;
 }
 
+/* "start of log" marker, shown when the oldest entries are reached */
+.req-start td {
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+.log-start {
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+
 /* Per-request table: cap the height and colour the status cell */
 table.req {
   max-height: 420px;
@@ -356,6 +372,11 @@ button.filter.active {
   border-color: var(--accent);
   color: #06281f;
   font-weight: 600;
+}
+
+button.filter:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 /* Issues list */

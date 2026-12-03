@@ -30,6 +30,7 @@ const state = {
 };
 
 let loadToken = 0; // guards against a slow load racing a newer one
+
 let dirty = false;
 let stream: EventSource | null = null;
 
@@ -866,6 +867,66 @@ const KIND_LABEL: Record<LogEvent["kind"], string> = {
   warning: "warn",
 };
 
+// ---------------------------------------------------------------------------
+// Scroll loader: show the newest batch of entries, append older batches as the
+// user scrolls near the bottom, and end with a "start of log" marker. One
+// instance per container; call setData() whenever the data or filter changes to
+// reset back to the newest batch. Works for both the requests table (append rows
+// into the tbody, listen to the table's scroll) and the logs list (append into
+// the list itself).
+// ---------------------------------------------------------------------------
+
+const SCROLL_BATCH = 200;
+
+function makeScrollLoader(
+  scrollEl: HTMLElement,
+  appendEl: HTMLElement,
+  renderMarker: () => string,
+) {
+  let entries: unknown[] = [];
+  let renderBatch: (batch: unknown[]) => string = () => "";
+  let shown = 0;
+  let attached = false;
+
+  const nearBottom = () =>
+    scrollEl.scrollTop + scrollEl.clientHeight >= scrollEl.scrollHeight - 80;
+
+  const appendNext = () => {
+    if (shown >= entries.length) return;
+    const end = Math.min(shown + SCROLL_BATCH, entries.length);
+    appendEl.insertAdjacentHTML("beforeend", renderBatch(entries.slice(shown, end)));
+    shown = end;
+    if (shown >= entries.length) {
+      appendEl.insertAdjacentHTML("beforeend", renderMarker());
+    }
+  };
+
+  // Keep appending while the container is still short and more entries remain,
+  // so a short first batch fills the viewport before waiting for a scroll.
+  const handleScroll = () => {
+    while (shown < entries.length && nearBottom()) appendNext();
+  };
+
+  const setData = (
+    nextEntries: unknown[],
+    nextRenderBatch: (batch: unknown[]) => string,
+  ) => {
+    entries = nextEntries;
+    renderBatch = nextRenderBatch;
+    if (!attached) {
+      scrollEl.addEventListener("scroll", handleScroll, { passive: true });
+      attached = true;
+    }
+    shown = 0;
+    appendEl.innerHTML = "";
+    if (entries.length === 0) return;
+    appendNext();
+    handleScroll();
+  };
+
+  return { setData };
+}
+
 function renderIssues() {
   const all = issues();
   const filtered = errorFilter === "all" ? all : all.filter((i) => i.kind === errorFilter);
@@ -880,21 +941,50 @@ function renderIssues() {
   }
 
   const list = $("issue-list");
-  const MAX = 300;
-  const slice = filtered.slice(-MAX).reverse();
-  if (slice.length === 0) {
+  if (filtered.length === 0) {
     list.innerHTML = `<div class="empty">${state.file == null ? "no file loaded" : "nothing matches this filter"}</div>`;
-  } else {
-    list.innerHTML = slice
-      .map(
-        (i) => `<div class="issue ${i.level}">
+    return;
+  }
+  // Newest first: the newest entries lead, and scrolling down appends older
+  // batches until the whole filtered set is shown. The filter buttons and the
+  // summary strip above are computed over the full filtered set regardless of
+  // how many entries are visible.
+  const newestFirst = [...filtered].reverse();
+  const entryHtml = (i: Issue) => `<div class="issue ${i.level}">
           <span class="issue-time">${fmtClock(i.time)}</span>
           <span class="issue-cat kind-${i.kind}">${KIND_LABEL[i.kind]}</span>
           <span class="issue-msg">${escapeHtml(i.summary)}</span>
-        </div>`
-      )
-      .join("");
+        </div>`;
+  // Re-armed on every render (file load, live line, filter change), which
+  // resets the list back to the newest batch.
+  getIssueScroll().setData(newestFirst, (batch) =>
+    (batch as Issue[]).map(entryHtml).join(""),
+  );
+}
+
+// The list (div#issue-list) is what scrolls (flex + overflow-y), so the loader
+// listens to it and appends entries into it directly. Created lazily because
+// the $() helper is defined later in the module.
+let issueScroll: ReturnType<typeof makeScrollLoader> | null = null;
+function getIssueScroll() {
+  if (!issueScroll) {
+    const list = $("issue-list");
+    issueScroll = makeScrollLoader(list, list, () => `<div class="log-start">start of log</div>`);
   }
+  return issueScroll;
+}
+
+// The table (table.req) is what scrolls (max-height + overflow-y), so the
+// loader listens to the table and appends rows into its tbody. Created lazily
+// because the $() helper is defined later in the module.
+let reqScroll: ReturnType<typeof makeScrollLoader> | null = null;
+function getReqScroll() {
+  if (!reqScroll) {
+    const body = $("req-body");
+    const table = body.closest("table") as HTMLElement;
+    reqScroll = makeScrollLoader(table, body, () => `<tr class="req-start"><td colspan="8">start of log</td></tr>`);
+  }
+  return reqScroll;
 }
 
 function renderRequestTable() {
@@ -921,19 +1011,18 @@ function renderRequestTable() {
     (s.truncated > 0 ? ` · ${fmtNum(s.truncated)} truncated` : "");
   renderRequestSummary(s);
 
-  // Newest first, capped so a huge log stays fast.
-  const MAX = 200;
-  const slice = rows.slice(-MAX).reverse();
+  // Newest first: the newest requests lead, and scrolling down appends older
+  // batches until the whole set is shown. The summary above is computed over
+  // all rows regardless of how many are visible.
   const cell = (v: string | number | null | undefined, cls = "") =>
     v == null ? `<td class="num ${cls}">—</td>` : `<td class="num ${cls}">${v}</td>`;
-  body.innerHTML = slice
-    .map((r) => {
-      const prefill = r.prefillTps != null ? Math.round(r.prefillTps).toLocaleString("en-US") : null;
-      const gen = r.genTps != null ? r.genTps.toFixed(1) : null;
-      const total = r.totalMs != null ? Math.round(r.totalMs / 1000).toLocaleString("en-US") : null;
-      const draft = r.draftAcceptance != null ? (r.draftAcceptance * 100).toFixed(0) + "%" : null;
-      const status = r.truncated ? "truncated" : r.done ? "done" : "running";
-      return `<tr class="${status}">
+  const rowHtml = (r: RequestRow) => {
+    const prefill = r.prefillTps != null ? Math.round(r.prefillTps).toLocaleString("en-US") : null;
+    const gen = r.genTps != null ? r.genTps.toFixed(1) : null;
+    const total = r.totalMs != null ? Math.round(r.totalMs / 1000).toLocaleString("en-US") : null;
+    const draft = r.draftAcceptance != null ? (r.draftAcceptance * 100).toFixed(0) + "%" : null;
+    const status = r.truncated ? "truncated" : r.done ? "done" : "running";
+    return `<tr class="${status}">
         <td class="num">${r.index}</td>
         <td>${fmtClock(r.time - t0)}</td>
         ${cell(r.promptTokens != null ? r.promptTokens.toLocaleString("en-US") : null)}
@@ -943,8 +1032,10 @@ function renderRequestTable() {
         ${cell(draft)}
         <td class="status ${status}">${status}</td>
       </tr>`;
-    })
-    .join("");
+  };
+  getReqScroll().setData([...rows].reverse(), (batch) =>
+    (batch as RequestRow[]).map(rowHtml).join(""),
+  );
 }
 
 function renderRequestSummary(s: ReturnType<typeof requestSummary> | null) {
