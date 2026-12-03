@@ -1531,7 +1531,7 @@ function renderLive() {
   $("lv-unloaded").textContent = fmtNum(models.length - loaded - failed);
   $("lv-failed").textContent = fmtNum(failed);
   $("live-fleet-meta").textContent =
-    `${fmtNum(models.length)} models · updated ${fmtClock(Date.now())}`;
+    `${fmtNum(models.length)} models · updated ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`;
 
   const body = $("live-fleet-body") as HTMLTableSectionElement;
   if (models.length === 0) {
