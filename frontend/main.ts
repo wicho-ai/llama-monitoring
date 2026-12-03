@@ -485,8 +485,8 @@ function summarize(ev: LogEvent): string {
       return ev.message;
     case "timing": {
       const parts: string[] = [];
-      if (ev.genTps != null) parts.push(`${ev.genTps.toFixed(1)} gen t/s`);
-      if (ev.promptTps != null) parts.push(`${ev.promptTps.toFixed(0)} prompt t/s`);
+      if (ev.genTps != null) parts.push(`${ev.genTps.toFixed(1)} decode t/s`);
+      if (ev.promptTps != null) parts.push(`${ev.promptTps.toFixed(0)} prefill t/s`);
       if (ev.totalMs != null) parts.push(`${ev.totalMs.toFixed(0)} ms total`);
       if (ev.draftAcceptance != null) parts.push(`draft ${(ev.draftAcceptance * 100).toFixed(0)}%`);
       if (ev.tg != null) parts.push(`${ev.tg.toFixed(1)} t/s`);
@@ -655,8 +655,8 @@ function makeCharts() {
       $("perf-chart"),
       [
         { label: "t" },
-        { label: "gen t/s", stroke: "#5eead4", width: 1.5, fill: "rgba(94,234,212,0.08)", points: { size: 0 }, scale: "left" },
-        { label: "prompt t/s", stroke: "#818cf8", width: 1.5, points: { size: 0 }, scale: "right" },
+        { label: "decode t/s", stroke: "#5eead4", width: 1.5, fill: "rgba(94,234,212,0.08)", points: { size: 0 }, scale: "left" },
+        { label: "prefill t/s", stroke: "#818cf8", width: 1.5, points: { size: 0 }, scale: "right" },
       ],
       { scales: { left: { auto: true }, right: rightScaleFromZero }, leftStroke: "#5eead4", rightStroke: "#818cf8" }
     ),
@@ -697,7 +697,6 @@ const $ = (id: string) => document.getElementById(id) as HTMLElement;
 let errorFilter: "all" | LogEvent["kind"] = "all";
 
 function renderStatus() {
-  const gpus = new Map<string, number>();
   let genSum = 0, genN = 0;
   let promptSum = 0, promptN = 0;
   let draftSum = 0, draftN = 0;
@@ -736,20 +735,13 @@ function renderStatus() {
   const cacheHitRate = cacheTotal > 0 ? (cacheRestored / cacheTotal) * 100 : 0;
   const cacheMissRate = cacheTotal > 0 ? (cacheCreated / cacheTotal) * 100 : 0;
 
-  // GPUS and mem used come from the peak breakdown (model loaded).
+  // Mem used comes from the peak breakdown (model loaded).
   let memUsed = 0;
   for (const row of peakBreakdown?.rows ?? []) {
-    if (row.kind === "device") {
-      const name = row.description ?? row.name;
-      gpus.set(name, (gpus.get(name) ?? 0) + 1);
-    }
     // self = model + context + compute + anything else the device holds.
     memUsed += row.self;
   }
 
-  $("st-gpus").textContent = gpus.size
-    ? [...gpus].map(([name, count]) => (count > 1 ? `${count} × ${name}` : name)).join(" · ")
-    : "—";
   $("st-gen").textContent = genTps != null ? genTps.toFixed(1) : "—";
   $("st-prompt").textContent = promptTps != null ? promptTps.toFixed(0) : "—";
   $("st-draft").textContent = draft != null ? (draft * 100).toFixed(1) + "%" : "—";

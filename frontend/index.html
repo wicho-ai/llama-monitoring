@@ -28,17 +28,12 @@
         <div class="page" id="page-performance" hidden>
           <section class="card status" id="status-card">
             <div class="stat">
-              <div class="stat-label">gpus</div>
-              <div class="stat-value" id="st-gpus">—</div>
-              <div class="stat-sub">from memory breakdown</div>
-            </div>
-            <div class="stat">
-              <div class="stat-label">gen</div>
+              <div class="stat-label">decode</div>
               <div class="stat-value"><span id="st-gen">—</span> <small>t/s</small></div>
               <div class="stat-sub">decoding, average</div>
             </div>
             <div class="stat">
-              <div class="stat-label">prompt</div>
+              <div class="stat-label">prefill</div>
               <div class="stat-value"><span id="st-prompt">—</span> <small>t/s</small></div>
               <div class="stat-sub">prefill, average</div>
             </div>
@@ -116,12 +111,12 @@
               <div class="stat-sub">median</div>
             </div>
             <div class="stat">
-              <div class="stat-label">prompt</div>
+              <div class="stat-label">prefill</div>
               <div class="stat-value"><span id="rs-prefill">—</span> <small>t/s</small></div>
               <div class="stat-sub">prefill, median</div>
             </div>
             <div class="stat">
-              <div class="stat-label">gen</div>
+              <div class="stat-label">decode</div>
               <div class="stat-value"><span id="rs-gen">—</span> <small>t/s</small></div>
               <div class="stat-sub">decoding, median</div>
             </div>
@@ -151,7 +146,7 @@
                   <th>time</th>
                   <th class="num">prompt tok</th>
                   <th class="num">prefill t/s</th>
-                  <th class="num">gen t/s</th>
+                  <th class="num">decode t/s</th>
                   <th class="num">total s</th>
                   <th class="num">draft</th>
                   <th>status</th>
@@ -284,12 +279,12 @@
               <h2><span class="lv-model-name"></span> <span class="meta lv-model-meta"></span></h2>
               <div class="status five">
                 <div class="stat">
-                  <div class="stat-label">gen</div>
+                  <div class="stat-label">decode</div>
                   <div class="stat-value"><span class="lv-gen">—</span> <small>t/s</small></div>
                   <div class="stat-sub">decoding, live</div>
                 </div>
                 <div class="stat">
-                  <div class="stat-label">prompt</div>
+                  <div class="stat-label">prefill</div>
                   <div class="stat-value"><span class="lv-prompt">—</span> <small>t/s</small></div>
                   <div class="stat-sub">prefill, live</div>
                 </div>
