@@ -1115,6 +1115,298 @@ function markDirty() {
 }
 
 // ---------------------------------------------------------------------------
+// Live page: the model LIST arrives over the router's status stream
+// (SSE, /api/live/models-sse); each status event triggers one re-fetch of
+// /api/live/models for the authoritative list. The per-model NUMBERS are
+// still fetched on a timer, because they are live gauges, not events.
+// The router may be down or not configured at all; both are shown as a
+// plain message instead of an error, and the connection keeps retrying.
+// ---------------------------------------------------------------------------
+
+type LiveModel = {
+  id: string;
+  status?: { value?: string; failed?: boolean; exit_code?: number };
+  architecture?: { input_modalities?: string[]; output_modalities?: string[] };
+  meta?: { n_params?: number; size?: number; ftype?: string; n_ctx?: number };
+};
+
+type LiveDetail = {
+  gen: number | null;
+  prompt: number | null;
+  draft: number | null;
+  ctxMax: number | null;
+  processing: number | null;
+  deferred: number | null;
+};
+
+const liveState = {
+  models: [] as LiveModel[],
+  detail: new Map<string, LiveDetail>(),
+  error: null as string | null,
+};
+
+// The proxy answers 503 {error:"not configured"} when --llama-server is unset
+// and 502 {error:"router not reachable: ..."} when the router is down or slow.
+// Both are states to display, not exceptions to log.
+class LiveApiError extends Error {}
+
+async function liveFetch(url: string, kind: "json" | "text"): Promise<unknown> {
+  const res = await fetch(url);
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    const message = body?.error ?? `GET ${url} -> ${res.status}`;
+    if (res.status === 503 || res.status === 502) throw new LiveApiError(message);
+    throw new Error(message);
+  }
+  return kind === "text" ? (await res.text()) : (await res.json());
+}
+
+/** Parse Prometheus text into name -> value, ignoring HELP/TYPE and labels. */
+function parsePrometheus(text: string): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const line of text.split("\n")) {
+    if (!line || line.startsWith("#")) continue;
+    const m = line.match(/^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+(-?[0-9.eE+]+)\s*$/);
+    if (!m) continue;
+    const v = Number(m[2]);
+    if (Number.isFinite(v)) out[m[1]] = v;
+  }
+  return out;
+}
+
+function liveDetailFrom(model: LiveModel, metricsText: string): LiveDetail {
+  const m = parsePrometheus(metricsText);
+  // The router namespaces every metric with "llamacpp:", so the parsed keys
+  // carry that prefix; look them up by the full name.
+  const draft = m["llamacpp:spec_decode_num_draft_tokens_total"] ?? 0;
+  const accepted = m["llamacpp:spec_decode_num_accepted_tokens_total"] ?? 0;
+  return {
+    gen: m["llamacpp:predicted_tokens_seconds"] ?? null,
+    prompt: m["llamacpp:prompt_tokens_seconds"] ?? null,
+    draft: draft > 0 ? accepted / draft : null,
+    ctxMax: m["llamacpp:n_tokens_max"] ?? null,
+    processing: m["llamacpp:requests_processing"] ?? null,
+    deferred: m["llamacpp:requests_deferred"] ?? null,
+  };
+}
+
+function isLiveFailed(m: LiveModel): boolean {
+  return m.status?.failed === true || m.status?.value === "failed";
+}
+
+// The model list arrives over SSE, but the per-model numbers (metrics) are
+// live gauges, so they stay on a timer.
+const LIVE_METRICS_MS = 5000;
+const LIVE_SSE_RETRY_MS = 3000;
+let liveTimer: number | null = null; // metrics timer
+let liveBusy = false; // a slow metrics pass is still running; skip this tick
+let liveSource: EventSource | null = null;
+let liveSseRetry: number | null = null;
+let liveListPending = false; // a list re-fetch is already running
+let liveListQueued = false; // an event arrived while that re-fetch ran
+
+/** Fetch the authoritative model list and re-render. */
+async function liveFetchModels() {
+  try {
+    const body = (await liveFetch("/api/live/models", "json")) as { models?: LiveModel[] };
+    liveState.models = body.models ?? [];
+    liveState.error = null;
+  } catch (err) {
+    liveState.error = err instanceof Error ? err.message : String(err);
+    liveState.models = [];
+    liveState.detail.clear();
+  }
+  renderLive();
+}
+
+/** Refresh the per-model numbers for every loaded model. */
+async function liveRefreshMetrics() {
+  if (liveBusy || liveState.error) return;
+  liveBusy = true;
+  try {
+    const loaded = liveState.models.filter((m) => m.status?.value === "loaded");
+    await Promise.all(
+      loaded.map(async (m) => {
+        const q = encodeURIComponent(m.id);
+        try {
+          // The router 400s /metrics and /slots without the model name, so
+          // both are fetched per model; a failure here keeps the previous
+          // numbers (or shows "—") rather than blanking the whole page.
+          const metricsText = (await liveFetch(`/api/live/metrics?model=${q}`, "text")) as string;
+          liveState.detail.set(m.id, liveDetailFrom(m, metricsText));
+        } catch {
+          // keep whatever we had last time
+        }
+      })
+    );
+    for (const id of [...liveState.detail.keys()]) {
+      if (!loaded.some((m) => m.id === id)) liveState.detail.delete(id);
+    }
+  } finally {
+    liveBusy = false;
+    renderLive();
+  }
+}
+
+/**
+ * A status event means the list may have changed, so re-fetch it once.
+ * Events can arrive in bursts (the router pushes one per model on startup),
+ * so while a re-fetch is running, extra events just set a flag and a single
+ * follow-up re-fetch happens when the current one finishes.
+ */
+function liveOnStatusEvent() {
+  if (liveListPending) {
+    liveListQueued = true;
+    return;
+  }
+  liveListPending = true;
+  void (async () => {
+    try {
+      await liveFetchModels();
+    } finally {
+      liveListPending = false;
+      if (liveListQueued) {
+        liveListQueued = false;
+        void liveOnStatusEvent();
+      }
+    }
+  })();
+}
+
+function closeLiveSource() {
+  if (liveSource) {
+    liveSource.close();
+    liveSource = null;
+  }
+}
+
+function startLiveSse() {
+  closeLiveSource();
+  if (liveSseRetry != null) {
+    clearTimeout(liveSseRetry);
+    liveSseRetry = null;
+  }
+  const source = new EventSource("/api/live/models-sse");
+  liveSource = source;
+  source.addEventListener("model_status", liveOnStatusEvent);
+  source.onopen = () => {
+    // The stream is (re)established. The router is quiet while the fleet is
+    // stable, so after a reconnect no event may ever come: clear the
+    // reconnect banner and re-sync the list ourselves.
+    if (liveState.error) {
+      liveState.error = null;
+      void liveFetchModels();
+    }
+  };
+  source.onerror = () => {
+    // EventSource reconnects by itself, but the proxy ends the stream when
+    // the router is down, so it would sit silent; close it and retry on our
+    // own so the banner reflects reality and the retry is predictable.
+    closeLiveSource();
+    liveState.error = "router status stream lost — reconnecting";
+    renderLive();
+    liveSseRetry = window.setTimeout(startLiveSse, LIVE_SSE_RETRY_MS);
+  };
+}
+
+function startLivePolling() {
+  stopLivePolling();
+  startLiveSse();
+  void liveFetchModels(); // initial list, don't wait for the first event
+  liveRefreshMetrics();
+  liveTimer = window.setInterval(liveRefreshMetrics, LIVE_METRICS_MS);
+}
+
+function stopLivePolling() {
+  if (liveTimer != null) {
+    clearInterval(liveTimer);
+    liveTimer = null;
+  }
+  if (liveSseRetry != null) {
+    clearTimeout(liveSseRetry);
+    liveSseRetry = null;
+  }
+  closeLiveSource();
+}
+
+function renderLive() {
+  const offline = $("live-offline");
+  const summary = $("live-summary");
+  const fleetCard = $("live-fleet-body").closest("section") as HTMLElement;
+  const modelsWrap = $("live-models");
+
+  if (liveState.error) {
+    $("live-offline-msg").textContent = liveState.error;
+    offline.hidden = false;
+    summary.hidden = true;
+    fleetCard.hidden = true;
+    modelsWrap.innerHTML = "";
+    return;
+  }
+  offline.hidden = true;
+  summary.hidden = false;
+  fleetCard.hidden = false;
+
+  const models = liveState.models;
+  const loaded = models.filter((m) => m.status?.value === "loaded").length;
+  const failed = models.filter(isLiveFailed).length;
+  $("lv-total").textContent = fmtNum(models.length);
+  $("lv-loaded").textContent = fmtNum(loaded);
+  $("lv-unloaded").textContent = fmtNum(models.length - loaded - failed);
+  $("lv-failed").textContent = fmtNum(failed);
+  $("live-fleet-meta").textContent =
+    `${fmtNum(models.length)} models · updated ${fmtClock(Date.now())}`;
+
+  const body = $("live-fleet-body") as HTMLTableSectionElement;
+  if (models.length === 0) {
+    body.innerHTML = `<tr><td colspan="7" class="empty">no models in the router</td></tr>`;
+  } else {
+    body.innerHTML = models
+      .map((m) => {
+        const failed = isLiveFailed(m);
+        const value = m.status?.value ?? "unknown";
+        const cls = failed ? "failed" : value === "loaded" ? "loaded" : "unloaded";
+        const label = failed
+          ? `failed${m.status?.exit_code != null ? ` (exit ${m.status.exit_code})` : ""}`
+          : value;
+        return `<tr${failed ? ' class="failed"' : ""}>
+          <td>${escapeHtml(m.id)}</td>
+          <td class="status ${cls}">${label}</td>
+          <td>${m.architecture?.input_modalities?.join(", ") ?? "—"}</td>
+          <td>${m.architecture?.output_modalities?.join(", ") ?? "—"}</td>
+          <td class="num">${m.meta?.n_params != null ? fmtNum(m.meta.n_params) : "—"}</td>
+          <td class="num">${m.meta?.size != null ? fmtBytes(m.meta.size) : "—"}</td>
+          <td class="num">${m.meta?.n_ctx != null ? fmtNum(m.meta.n_ctx) : "—"}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  const tpl = $("live-model-card") as HTMLTemplateElement;
+  modelsWrap.innerHTML = "";
+  for (const m of models.filter((x) => x.status?.value === "loaded")) {
+    const card = tpl.content.cloneNode(true) as DocumentFragment;
+    const d = liveState.detail.get(m.id);
+    card.querySelector(".lv-model-name")!.textContent = m.id;
+    const metaBits: string[] = [];
+    if (m.meta?.ftype) metaBits.push(m.meta.ftype);
+    if (m.meta?.n_ctx != null) metaBits.push(`ctx ${fmtNum(m.meta.n_ctx)}`);
+    card.querySelector(".lv-model-meta")!.textContent = metaBits.join(" · ");
+    card.querySelector(".lv-gen")!.textContent = d?.gen != null ? d.gen.toFixed(1) : "—";
+    card.querySelector(".lv-prompt")!.textContent =
+      d?.prompt != null ? Math.round(d.prompt).toLocaleString("en-US") : "—";
+    card.querySelector(".lv-draft")!.textContent = d?.draft != null ? (d.draft * 100).toFixed(0) + "%" : "—";
+    card.querySelector(".lv-ctx")!.textContent =
+      d?.ctxMax != null
+        ? fmtNum(d.ctxMax) + (m.meta?.n_ctx != null ? ` / ${fmtNum(m.meta.n_ctx)}` : "")
+        : "—";
+    card.querySelector(".lv-req")!.textContent =
+      d?.processing != null ? `${d.processing} / ${d.deferred ?? 0}` : "—";
+    modelsWrap.appendChild(card);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Wiring
 // ---------------------------------------------------------------------------
 
@@ -1145,6 +1437,7 @@ async function init() {
     performance: document.getElementById("page-performance") as HTMLElement,
     requests: document.getElementById("page-requests") as HTMLElement,
     logs: document.getElementById("page-logs") as HTMLElement,
+    live: document.getElementById("page-live") as HTMLElement,
   };
   navItems.forEach((item) => {
     item.addEventListener("click", () => {
@@ -1154,6 +1447,10 @@ async function init() {
       for (const [name, el] of Object.entries(pages)) el.hidden = name !== page;
       // Resize charts when the performance page becomes visible.
       if (page === "performance") resizeCharts();
+      // The Live page polls the router; poll only while it is the visible
+      // page, so a hidden page costs nothing.
+      if (page === "live") startLivePolling();
+      else stopLivePolling();
     });
   });
 

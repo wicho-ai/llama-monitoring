@@ -20,6 +20,7 @@
         <button class="nav-item active" data-page="performance">Performance</button>
         <button class="nav-item" data-page="requests">Requests</button>
         <button class="nav-item" data-page="logs">Logs</button>
+        <button class="nav-item" data-page="live">Live</button>
       </nav>
 
       <main id="app">
@@ -218,6 +219,90 @@
             </h2>
             <div id="issue-list" class="issues"></div>
           </section>
+        </div>
+
+        <!-- Live page -->
+        <div class="page" id="page-live" hidden>
+          <section class="card" id="live-offline" hidden>
+            <div class="empty" id="live-offline-msg">router not configured</div>
+          </section>
+
+          <section class="card status" id="live-summary">
+            <div class="stat">
+              <div class="stat-label">models</div>
+              <div class="stat-value" id="lv-total">—</div>
+              <div class="stat-sub">in the router</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">loaded</div>
+              <div class="stat-value" id="lv-loaded">—</div>
+              <div class="stat-sub">serving now</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">unloaded</div>
+              <div class="stat-value" id="lv-unloaded">—</div>
+              <div class="stat-sub">idle</div>
+            </div>
+            <div class="stat">
+              <div class="stat-label">failed</div>
+              <div class="stat-value" id="lv-failed">—</div>
+              <div class="stat-sub">exited</div>
+            </div>
+          </section>
+
+          <section class="card memory">
+            <h2>fleet <span class="meta" id="live-fleet-meta">—</span></h2>
+            <table class="mem live">
+              <thead>
+                <tr>
+                  <th>model</th>
+                  <th>status</th>
+                  <th>input</th>
+                  <th>output</th>
+                  <th class="num">params</th>
+                  <th class="num">size</th>
+                  <th class="num">ctx</th>
+                </tr>
+              </thead>
+              <tbody id="live-fleet-body"></tbody>
+            </table>
+          </section>
+
+          <div id="live-models"></div>
+
+          <!-- One card per loaded model, cloned into #live-models by main.ts. -->
+          <template id="live-model-card">
+            <section class="card">
+              <h2><span class="lv-model-name"></span> <span class="meta lv-model-meta"></span></h2>
+              <div class="status five">
+                <div class="stat">
+                  <div class="stat-label">gen</div>
+                  <div class="stat-value"><span class="lv-gen">—</span> <small>t/s</small></div>
+                  <div class="stat-sub">decoding, live</div>
+                </div>
+                <div class="stat">
+                  <div class="stat-label">prompt</div>
+                  <div class="stat-value"><span class="lv-prompt">—</span> <small>t/s</small></div>
+                  <div class="stat-sub">prefill, live</div>
+                </div>
+                <div class="stat">
+                  <div class="stat-label">draft acc</div>
+                  <div class="stat-value"><span class="lv-draft">—</span></div>
+                  <div class="stat-sub">speculative acceptance</div>
+                </div>
+                <div class="stat">
+                  <div class="stat-label">ctx</div>
+                  <div class="stat-value"><span class="lv-ctx">—</span></div>
+                  <div class="stat-sub">high-water / max</div>
+                </div>
+                <div class="stat">
+                  <div class="stat-label">requests</div>
+                  <div class="stat-value"><span class="lv-req">—</span></div>
+                  <div class="stat-sub">processing / deferred</div>
+                </div>
+              </div>
+            </section>
+          </template>
         </div>
       </main>
     </div>

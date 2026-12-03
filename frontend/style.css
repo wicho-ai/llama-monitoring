@@ -148,6 +148,22 @@ select {
 #page-logs {
   grid-template-rows: auto 1fr;
 }
+
+/* Live page: the summary strip and the fleet table size to their content; the
+   per-model live cards (cloned into #live-models) fill the rest. */
+#page-live {
+  grid-template-rows: auto;
+}
+
+/* #live-models is a plain div holding one card per loaded model; as a direct
+   child of the 12-column page grid it must span the full width, and it stacks
+   its cards with the same gap as the rest of the page. */
+#live-models {
+  grid-column: span 12;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
 #page-requests .card.memory {
   align-self: stretch;
 }
@@ -160,6 +176,14 @@ select {
   grid-column: span 12;
   min-height: 0;
   overflow: hidden;
+}
+
+/* The hidden attribute alone is overridden by the card's display (flex), so a
+   hidden card must actually disappear. The doubled .card class raises
+   specificity past the .card:not(.status) rule, which would otherwise win on
+   source order. */
+.page .card.card[hidden] {
+  display: none;
 }
 
 .page .card:not(.status) {
@@ -249,6 +273,24 @@ select {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* A 5-stat variant of the summary strip (the per-model live cards). */
+.status.five {
+  grid-template-columns: repeat(5, 1fr);
+}
+
+/* Fleet table: colour the status cell, flag the failed row. */
+table.live td.status {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+table.live td.status.loaded { color: var(--green); }
+table.live td.status.unloaded { color: var(--muted); }
+table.live td.status.failed { color: var(--red); }
+table.live tr.failed td {
+  background: rgba(248, 113, 113, 0.05);
 }
 
 /* Charts */
@@ -560,6 +602,20 @@ button.filter:disabled {
     grid-template-rows: auto auto auto auto;
   }
 
+  /* Live page: the page grid is a single column, the per-model cards stack
+     full-width, and the per-model stat strip stays at two columns. */
+  #page-live {
+    grid-template-rows: auto;
+  }
+
+  #live-models {
+    grid-column: 1 / -1;
+  }
+
+  #live-models .card {
+    grid-column: 1 / -1;
+  }
+
   .page .card,
   .page .card.half {
     grid-column: 1 / -1;
@@ -569,7 +625,8 @@ button.filter:disabled {
     height: 280px;
   }
 
-  .status {
+  .status,
+  .status.five {
     grid-template-columns: repeat(2, 1fr);
   }
 

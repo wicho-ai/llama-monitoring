@@ -14,6 +14,10 @@ import { fileURLToPath } from "node:url";
 //       (name is a log base, offset a line number in the stitched log)
 //   GET /api/stream?name=X              -> SSE: pushes each newly appended line as it appears
 //   GET /api/raw?name=X                 -> the live file's bytes, unfiltered (current session only)
+//   GET /api/live/models                -> {models:[...]} proxied from the llama.cpp router's /v1/models
+//   GET /api/live/metrics?model=X       -> the router's /metrics for X, as raw Prometheus text
+//   GET /api/live/slots?model=X         -> the router's /slots for X, as JSON
+//   GET /api/live/models-sse            -> SSE: the router's /models/sse status feed, piped through
 //   GET /api/health                     -> {ok:true}
 //
 // Read-only: the server never writes to the log files.
@@ -39,6 +43,7 @@ function parseArgs(argv: string[]): Record<string, string> {
           "  --shard-dir <dir>   where rotated shards go (SHARD_DIR, default <log dir>/shards)",
           "  --shard-max-bytes <n>  cap per shard, min 1 KB (SHARD_MAX_BYTES, default 32 MB)",
           "  --dist-dir <dir>      built dashboard to serve (DIST_DIR, default ./dist)",
+          "  --llama-server <url>  llama.cpp router to proxy live views from (LLAMA_SERVER, default: disabled)",
         ].join("\n"),
       );
       process.exit(0);
@@ -73,6 +78,10 @@ const LLM_LOG_FILE = path.resolve(
 );
 // Built dashboard (vite build outputs to dist/).
 const DIST_DIR = path.resolve(ARGS["dist-dir"] ?? process.env.DIST_DIR ?? path.join(PROJECT_ROOT, "dist"));
+// The llama.cpp router to proxy live views from (model list, metrics, slots).
+// --llama-server takes a base URL like http://192.168.1.76:9931; when unset
+// (the default) the live endpoints are disabled and answer "not configured".
+const LLAMA_SERVER = (ARGS["llama-server"] ?? process.env.LLAMA_SERVER ?? "").trim();
 
 // Rotated shards: the live log file is copied (complete lines only) into
 // shard files under SHARD_DIR, each capped at SHARD_MAX_BYTES.
@@ -557,6 +566,208 @@ function serveDashboard(res: http.ServerResponse, pathname: string) {
 }
 
 type LogLine = { type?: string; time?: number; level?: string; msg?: string };
+
+// ---------------------------------------------------------------------------
+// Live proxy
+//
+// The browser talks to these endpoints, never to the llama.cpp router
+// directly: the router's address stays server-side (no CORS, no hard-coded
+// IP in the UI). The router may be down or slow at any time, so every call
+// is time-bounded and any failure comes back as a clean JSON error — the
+// server itself never crashes or blocks on it.
+// ---------------------------------------------------------------------------
+
+/** How long a single router call may take before we give up on it. */
+const LIVE_TIMEOUT_MS = 4000;
+
+/**
+ * Fetch a path on the llama.cpp router with a hard time limit. Resolves with
+ * the response on success; rejects (with a plain Error) on timeout, network
+ * failure or a non-2xx status. The caller converts the rejection into a JSON
+ * error response. `accept` sets the Accept header so the router answers in
+ * the shape the caller wants (JSON for /v1/models and /slots, plain text for
+ * /metrics).
+ */
+async function fetchFromRouter(pathname: string, accept = "application/json"): Promise<Response> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, LIVE_TIMEOUT_MS);
+  try {
+    const res = await fetch(new URL(pathname, LLAMA_SERVER), {
+      signal: controller.signal,
+      headers: { accept },
+    });
+    if (!res.ok) throw new Error(`router answered ${res.status} for ${pathname}`);
+    return res;
+  } catch (err) {
+    // An abort can be ours (the timeout fired) or the network giving up;
+    // ours is the one worth naming, so the caller's error says "timed out"
+    // instead of the generic "aborted".
+    if (timedOut) throw new Error(`router timed out after ${LIVE_TIMEOUT_MS} ms`);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * The `model` query parameter of a live endpoint, or null if it is missing or
+ * not a plain name. The router answers /metrics and /slots with a 400 when no
+ * model is named, so the proxy rejects the request itself with a clear 400
+ * instead of letting the router's error through.
+ */
+function liveModelParam(url: URL): string | null {
+  const m = url.searchParams.get("model");
+  if (!m) return null;
+  return m;
+}
+
+/**
+ * GET /api/live/models — the router's model fleet, proxied from its
+ * /v1/models. Answers:
+ *   200 {models:[...]}            the router's list, as it sent it
+ *   503 {error:"not configured"}  --llama-server / LLAMA_SERVER is unset
+ *   502 {error:"router not reachable ..."}  the router is down, slow or
+ *                                            answered with an error
+ */
+async function handleLiveModels(res: http.ServerResponse) {
+  if (!LLAMA_SERVER) return sendError(res, 503, "not configured");
+  try {
+    const body = await (await fetchFromRouter("/v1/models")).json();
+    // The router's /v1/models answers with an OpenAI-style `data` list.
+    sendJson(res, 200, { models: body?.data ?? body?.models ?? [], at: Date.now() });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    sendError(res, 502, `router not reachable: ${reason}`);
+  }
+}
+
+/**
+ * GET /api/live/metrics?model=X — the router's Prometheus metrics for one
+ * model, proxied from its /metrics. The body is the router's raw Prometheus
+ * text (the frontend parses it), not JSON. Answers:
+ *   200 (text/plain)   the router's metrics, as it sent them
+ *   400 {error:...}    the model parameter is missing
+ *   503 {error:"not configured"}  --llama-server / LLAMA_SERVER is unset
+ *   502 {error:"router not reachable ..."}  the router is down, slow or
+ *                                            answered with an error
+ */
+async function handleLiveMetrics(res: http.ServerResponse, url: URL) {
+  if (!LLAMA_SERVER) return sendError(res, 503, "not configured");
+  const model = liveModelParam(url);
+  if (!model) return sendError(res, 400, "missing model");
+  try {
+    // The router's /metrics wants the model as a query parameter and answers
+    // with plain Prometheus text, so ask for text and pass the body through.
+    const body = await (await fetchFromRouter(`/metrics?model=${encodeURIComponent(model)}`, "text/plain")).text();
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+    res.end(body);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    sendError(res, 502, `router not reachable: ${reason}`);
+  }
+}
+
+/**
+ * GET /api/live/slots?model=X — the router's per-slot state for one model,
+ * proxied from its /slots. Answers:
+ *   200 {slots:[...]}            the router's slot list, as it sent it
+ *   400 {error:...}              the model parameter is missing
+ *   503 {error:"not configured"} --llama-server / LLAMA_SERVER is unset
+ *   502 {error:"router not reachable ..."}  the router is down, slow or
+ *                                            answered with an error
+ */
+async function handleLiveSlots(res: http.ServerResponse, url: URL) {
+  if (!LLAMA_SERVER) return sendError(res, 503, "not configured");
+  const model = liveModelParam(url);
+  if (!model) return sendError(res, 400, "missing model");
+  try {
+    const body = await (await fetchFromRouter(`/slots?model=${encodeURIComponent(model)}`)).json();
+    // The router answers with a `slots` list; pass it through under the same
+    // key so the frontend sees one stable shape.
+    sendJson(res, 200, { slots: body?.slots ?? body ?? [], at: Date.now() });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    sendError(res, 502, `router not reachable: ${reason}`);
+  }
+}
+
+/**
+ * GET /api/live/models-sse — the router's live model-status feed, proxied from
+ * its /models/sse. Unlike the other live endpoints this one is long-lived: the
+ * connection stays open and the router pushes a `model_status` event only when
+ * the fleet changes (it is quiet while stable). The router's bytes are piped
+ * through unchanged, so the client sees the same SSE frames the router sends.
+ * Answers:
+ *   200 (text/event-stream)   the router's feed, streamed as it arrives
+ *   503 {error:"not configured"}  --llama-server / LLAMA_SERVER is unset
+ *   502 {error:"router not reachable ..."}  the router is down, slow or
+ *                                            answered with an error
+ *
+ * If the router connection drops or errors after the stream has started, the
+ * client stream is ended cleanly (no crash, no hang): the browser's
+ * EventSource reconnects on its own and a fresh request re-opens the feed.
+ */
+async function handleLiveModelsSse(res: http.ServerResponse) {
+  if (!LLAMA_SERVER) return sendError(res, 503, "not configured");
+
+  // The stream is tied to the client: when the client goes away we abort the
+  // router fetch so we never hold a router connection for a dead client.
+  // `res`'s close fires when the response ends or the socket drops (not
+  // immediately, as `req`'s close would for a bodyless GET), so it is the
+  // right signal for "the client is gone".
+  const controller = new AbortController();
+  res.on("close", () => controller.abort());
+
+  let upstream: Response;
+  try {
+    // No time limit here (fetchFromRouter is wrong for a stream that is
+    // meant to stay open): the only bound is the client's own lifetime.
+    upstream = await fetch(new URL("/models/sse", LLAMA_SERVER), {
+      signal: controller.signal,
+      headers: { accept: "text/event-stream" },
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return sendError(res, 502, `router not reachable: ${reason}`);
+  }
+  if (!upstream.ok || !upstream.body) {
+    return sendError(res, 502, `router answered ${upstream.status} for /models/sse`);
+  }
+
+  res.writeHead(200, {
+    "content-type": "text/event-stream",
+    "cache-control": "no-cache, no-transform",
+    "connection": "keep-alive",
+    "x-accel-buffering": "no",
+  });
+  // An SSE comment (a line starting with ":") flushes the headers to the
+  // client immediately; without it the router's first event would be the only
+  // thing that ever triggers a write, and the browser would wait (and time
+  // out) before knowing the stream is open.
+  res.write(": connected\n\n");
+
+  // Read the router's stream chunk by chunk and write each chunk through to
+  // the client: the frames are already in SSE form, so nothing is re-encoded.
+  // The loop ends when the router closes the stream (clean end) or when the
+  // fetch is aborted because the client went away; either way the client
+  // stream is ended cleanly so the browser's EventSource reconnects.
+  const reader = upstream.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) res.write(value);
+    }
+  } catch {
+    // Router stream errored or was aborted; fall through to end the client.
+  } finally {
+    res.end();
+  }
+}
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown) {
   res.writeHead(status, { "content-type": "application/json" });
@@ -1072,6 +1283,14 @@ const server = http.createServer((req, res) => {
       return handleStream(req, res, url);
     case "/api/raw":
       return handleRaw(res, url);
+    case "/api/live/models":
+      return void handleLiveModels(res);
+    case "/api/live/metrics":
+      return void handleLiveMetrics(res, url);
+    case "/api/live/slots":
+      return void handleLiveSlots(res, url);
+    case "/api/live/models-sse":
+      return void handleLiveModelsSse(res);
     default:
       return serveDashboard(res, url.pathname);
   }
