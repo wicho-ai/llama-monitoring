@@ -10,7 +10,7 @@
     "prod": "npm run build && npm start",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "test": "tsx test/parser.test.ts && tsx test/stitch.test.ts && tsx test/stream.test.ts"
+    "test": "tsx test/parser.test.ts && tsx test/stitch.test.ts && tsx test/stream.test.ts && tsx test/live.test.ts"
   },
   "dependencies": {
     "uplot": "^1.6.32"

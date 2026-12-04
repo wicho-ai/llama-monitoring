@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { liveDetailFrom, type LiveDetail, type LiveModel } from "../shared/live.js";
 
 // Log server for llama-monitoring.
 // Reads a live llama.cpp log file (--llama-log-file, default ./tmp), copies
@@ -18,6 +19,8 @@ import { fileURLToPath } from "node:url";
 //   GET /api/live/metrics?model=X       -> the router's /metrics for X, as raw Prometheus text
 //   GET /api/live/slots?model=X         -> the router's /slots for X, as JSON
 //   GET /api/live/models-sse            -> SSE: the router's /models/sse status feed, piped through
+//   GET /api/live/stream                -> SSE: the Models page feed (router, models, progress,
+//                                          removed, metrics), one shared router connection
 //   GET /api/health                     -> {ok:true}
 //
 // Read-only: the server never writes to the log files.
@@ -25,7 +28,8 @@ import { fileURLToPath } from "node:url";
 
 // Command-line arguments. With npm, arguments after `npm start --` reach the
 // server; run `npm start -- --help` to see them. Each also has an env-var
-// fallback (HOST, PORT, LOG_FILE, DIST_DIR, SHARD_DIR, SHARD_MAX_BYTES)
+// fallback (HOST, PORT, LOG_FILE, DIST_DIR, SHARD_DIR, SHARD_MAX_BYTES,
+// LLAMA_SERVER, LIVE_INTERVAL_MS)
 // for callers that prefer the environment.
 function parseArgs(argv: string[]): Record<string, string> {
   const out: Record<string, string> = {};
@@ -44,6 +48,7 @@ function parseArgs(argv: string[]): Record<string, string> {
           "  --shard-max-bytes <n>  cap per shard, min 1 KB (SHARD_MAX_BYTES, default 32 MB)",
           "  --dist-dir <dir>      built dashboard to serve (DIST_DIR, default ./dist)",
           "  --llama-server <url>  llama.cpp router to proxy live views from (LLAMA_SERVER, default: disabled)",
+          "  --live-interval-ms <n>  how often to read router metrics while a browser watches, min 100 (LIVE_INTERVAL_MS, default 3000)",
         ].join("\n"),
       );
       process.exit(0);
@@ -82,6 +87,12 @@ const DIST_DIR = path.resolve(ARGS["dist-dir"] ?? process.env.DIST_DIR ?? path.j
 // --llama-server takes a base URL like http://192.168.1.76:9931; when unset
 // (the default) the live endpoints are disabled and answer "not configured".
 const LLAMA_SERVER = (ARGS["llama-server"] ?? process.env.LLAMA_SERVER ?? "").trim();
+// How often the monitor reads each loaded model's router metrics while at
+// least one browser is watching the Models page (milliseconds, min 100).
+const LIVE_INTERVAL_MS = Math.max(
+  100,
+  Number(ARGS["live-interval-ms"] ?? process.env.LIVE_INTERVAL_MS ?? 3000) || 3000,
+);
 
 // Rotated shards: the live log file is copied (complete lines only) into
 // shard files under SHARD_DIR, each capped at SHARD_MAX_BYTES.
@@ -505,10 +516,10 @@ function resolveLiveFile(): string | null {
 
 /**
  * Start the background loop that feeds the live file into the rotation engine.
- * A 500 ms tick is enough: feedLiveFile only reads bytes appended since the
+ * A 1 s tick is enough: feedLiveFile only reads bytes appended since the
  * last tick, so it is a cheap no-op when nothing new has landed. The SSE side
  * (fs.watch plus its own 1 s safety net) then delivers the new shard lines
- * to the dashboard, so end-to-end latency stays well under a second.
+ * to the dashboard, so end-to-end latency stays around a second or two.
  */
 function startRotationWatcher(): void {
   const tick = () => {
@@ -521,7 +532,7 @@ function startRotationWatcher(): void {
     }
   };
   tick(); // feed once immediately so the first lines land without waiting
-  setInterval(tick, 500);
+  setInterval(tick, 1000);
 }
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -767,6 +778,360 @@ async function handleLiveModelsSse(res: http.ServerResponse) {
   } finally {
     res.end();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Live hub: one router connection shared by every open Models page.
+//
+// Browsers join with an SSE response. While at least one is connected the hub
+// holds a single connection to the router's /models/sse feed and keeps the
+// latest model list; when the feed reports a change it re-fetches the list and
+// pushes it to every browser as `event: models`. Router trouble is pushed as
+// `event: router` {error}; the hub retries every LIVE_RETRY_MS and, once the
+// router answers again, pushes `router` {ok:true} followed by fresh `models`.
+// When the last browser leaves, the router connection is closed.
+//
+// Loading and download progress is kept per model and pushed as
+// `event: progress` {model, progress|null} (null once the model settles);
+// a removed model is dropped from the list and pushed as `event: removed`.
+//
+// While any browser is connected, every LIVE_INTERVAL_MS the hub reads
+// /metrics for each loaded model and pushes `event: metrics` {at, models}.
+//
+// Router events are handled in liveOnRouterEvent; event kinds it does not
+// know are ignored, so new kinds can be added there without touching the
+// connection logic.
+// ---------------------------------------------------------------------------
+
+const LIVE_RETRY_MS = 3000;
+
+type LiveRouterState = { ok: true } | { error: string };
+
+/**
+ * What a model is busy with right now, as pushed in `event: progress`.
+ * `loading`: the router's own stages while it loads the model (value 0..1).
+ * `downloading`: bytes done / total, summed over every file being fetched.
+ */
+type LiveProgress =
+  | { kind: "loading"; current: unknown; stages: unknown[]; value: number }
+  | { kind: "downloading"; done: number; total: number };
+
+const liveHub = {
+  /** Connected browser streams. */
+  clients: new Set<http.ServerResponse>(),
+  /** Latest model list from the router, or null before the first fetch. */
+  models: null as LiveModel[] | null,
+  /** Latest router state, or null before the first connect attempt ends. */
+  router: null as LiveRouterState | null,
+  /** Aborts the current router feed connection (null when none is open). */
+  feed: null as AbortController | null,
+  /** Pending reconnect after a router error. */
+  retryTimer: null as NodeJS.Timeout | null,
+  /** A model-list fetch is running / another was asked for meanwhile. */
+  modelsBusy: false,
+  modelsAgain: false,
+  /** Current progress per model id; a model with nothing going on has no entry. */
+  progress: new Map<string, LiveProgress>(),
+  /** Per model, the latest {done, total} for each file being downloaded. */
+  downloads: new Map<string, Map<string, { done: number; total: number }>>(),
+  /** Repeating metrics timer, running while any browser is connected. */
+  metricsTimer: null as NodeJS.Timeout | null,
+  /** A metrics pass is running (the next tick is skipped until it ends). */
+  metricsBusy: false,
+  /** Latest metrics pushed, or null before the first pass. */
+  metrics: null as { at: number; models: Record<string, LiveDetail> } | null,
+};
+
+/** Write one named SSE event to one browser stream. */
+function liveSend(res: http.ServerResponse, event: string, data: unknown) {
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+/** Write one named SSE event to every connected browser. */
+function liveBroadcast(event: string, data: unknown) {
+  for (const res of liveHub.clients) liveSend(res, event, data);
+}
+
+/**
+ * Add a browser stream to the hub. The first one opens the router feed.
+ * The caller has already written the SSE headers; the stream leaves the hub
+ * by itself when it closes.
+ */
+function liveHubJoin(res: http.ServerResponse) {
+  liveHub.clients.add(res);
+  res.on("close", () => liveHubLeave(res));
+  if (liveHub.clients.size === 1) {
+    liveConnect();
+    liveHub.metricsTimer = setInterval(() => void liveRefreshMetrics(), LIVE_INTERVAL_MS);
+  }
+}
+
+/** Remove a browser stream. When the last one leaves, close the router feed. */
+function liveHubLeave(res: http.ServerResponse) {
+  if (!liveHub.clients.delete(res)) return;
+  if (liveHub.clients.size > 0) return;
+  if (liveHub.retryTimer) clearTimeout(liveHub.retryTimer);
+  liveHub.retryTimer = null;
+  if (liveHub.metricsTimer) clearInterval(liveHub.metricsTimer);
+  liveHub.metricsTimer = null;
+  liveHub.metrics = null;
+  liveHub.feed?.abort();
+  liveHub.feed = null;
+  // Nobody is watching, so the cached list would only go stale; the next
+  // browser to join gets a fresh one.
+  liveHub.models = null;
+  liveHub.router = null;
+  liveHub.progress.clear();
+  liveHub.downloads.clear();
+}
+
+/** Record a router failure, tell the browsers, and schedule a reconnect. */
+function liveRouterFailed(feed: AbortController, reason: string) {
+  // Only the current feed may fail the hub; an old one that was replaced or
+  // closed because everyone left is ignored.
+  if (liveHub.feed !== feed) return;
+  feed.abort();
+  liveHub.feed = null;
+  liveHub.router = { error: `router not reachable: ${reason}` };
+  liveBroadcast("router", liveHub.router);
+  if (liveHub.clients.size === 0 || liveHub.retryTimer) return;
+  liveHub.retryTimer = setTimeout(() => {
+    liveHub.retryTimer = null;
+    if (liveHub.clients.size > 0) liveConnect();
+  }, LIVE_RETRY_MS);
+}
+
+/**
+ * Re-fetch the router's model list and push it as `event: models`. Calls that
+ * arrive while a fetch is running are folded into one more fetch after it, so
+ * a burst of router events costs at most two requests.
+ */
+async function liveRefreshModels() {
+  if (liveHub.modelsBusy) {
+    liveHub.modelsAgain = true;
+    return;
+  }
+  liveHub.modelsBusy = true;
+  try {
+    do {
+      liveHub.modelsAgain = false;
+      // Tie each fetch to the feed that is open when it starts, so a feed
+      // replaced during a fetch does not let stale results through.
+      const feed = liveHub.feed;
+      if (!feed) return;
+      try {
+        const body = await (await fetchFromRouter("/v1/models")).json();
+        if (liveHub.feed !== feed) return; // closed or replaced meanwhile
+        // Same shape as /api/live/models: the router's OpenAI-style `data` list.
+        liveHub.models = (body?.data ?? body?.models ?? []) as LiveModel[];
+        liveBroadcast("models", { models: liveHub.models, at: Date.now() });
+      } catch (err) {
+        liveRouterFailed(feed, err instanceof Error ? err.message : String(err));
+        return;
+      }
+    } while (liveHub.modelsAgain);
+  } finally {
+    liveHub.modelsBusy = false;
+  }
+}
+
+/**
+ * One metrics pass: read /metrics for every loaded model, convert it to the
+ * Models page numbers and push them all as `event: metrics` {at, models}.
+ * A tick that comes while the last pass still runs is skipped. A model whose
+ * fetch fails keeps its last numbers; models no longer loaded are dropped.
+ */
+async function liveRefreshMetrics() {
+  if (liveHub.metricsBusy || !liveHub.models || !liveHub.feed) return;
+  liveHub.metricsBusy = true;
+  const timer = liveHub.metricsTimer;
+  try {
+    const loaded = liveHub.models.filter((m) => m.status?.value === "loaded");
+    const previous = liveHub.metrics?.models ?? {};
+    const next: Record<string, LiveDetail> = {};
+    await Promise.all(
+      loaded.map(async (m) => {
+        try {
+          const text = await (
+            await fetchFromRouter(`/metrics?model=${encodeURIComponent(m.id)}`, "text/plain")
+          ).text();
+          next[m.id] = liveDetailFrom(m, text);
+        } catch {
+          if (previous[m.id]) next[m.id] = previous[m.id];
+        }
+      }),
+    );
+    // Everyone left (or left and came back) during the pass: drop the result.
+    if (liveHub.metricsTimer !== timer || !timer) return;
+    // A model removed during the pass keeps no numbers.
+    for (const id of Object.keys(next)) {
+      if (!liveHub.models?.some((m) => m.id === id)) delete next[id];
+    }
+    liveHub.metrics = { at: Date.now(), models: next };
+    liveBroadcast("metrics", liveHub.metrics);
+  } finally {
+    liveHub.metricsBusy = false;
+  }
+}
+
+/** React to one event from the router's /models/sse feed. */
+function liveOnRouterEvent(name: string, data: string) {
+  let msg: { model?: string; event?: string; data?: unknown } = {};
+  try {
+    msg = JSON.parse(data);
+  } catch {
+    // Not JSON: the SSE event name alone still says what happened.
+  }
+  const model = typeof msg.model === "string" ? msg.model : "";
+  const body = (msg.data && typeof msg.data === "object" ? msg.data : {}) as Record<string, any>;
+  switch (msg.event ?? name) {
+    case "model_status": {
+      const status = body.status;
+      const p = body.progress;
+      if (model && status === "loading" && p && typeof p === "object") {
+        liveSetProgress(model, {
+          kind: "loading",
+          current: p.current ?? null,
+          stages: Array.isArray(p.stages) ? p.stages : [],
+          value: Number(p.value) || 0,
+        });
+      } else if (model && (status === "loaded" || status === "unloaded" || status === "sleeping")) {
+        liveHub.downloads.delete(model);
+        liveSetProgress(model, null);
+      }
+      void liveRefreshModels();
+      break;
+    }
+    case "download_progress": {
+      if (!model) break;
+      // data is {<file url>: {done, total}}; keep each file's latest numbers
+      // and push the sum, so events that name only some files still add up.
+      const files = liveHub.downloads.get(model) ?? new Map<string, { done: number; total: number }>();
+      for (const [url, f] of Object.entries(body)) {
+        if (!f || typeof f !== "object") continue;
+        files.set(url, { done: Number((f as any).done) || 0, total: Number((f as any).total) || 0 });
+      }
+      liveHub.downloads.set(model, files);
+      let done = 0;
+      let total = 0;
+      for (const f of files.values()) {
+        done += f.done;
+        total += f.total;
+      }
+      liveSetProgress(model, { kind: "downloading", done, total });
+      break;
+    }
+    case "model_remove":
+      if (!model) break;
+      liveHub.progress.delete(model);
+      liveHub.downloads.delete(model);
+      if (liveHub.models) liveHub.models = liveHub.models.filter((m) => m.id !== model);
+      if (liveHub.metrics) delete liveHub.metrics.models[model];
+      liveBroadcast("removed", { model });
+      break;
+    case "models_reload":
+      void liveRefreshModels();
+      break;
+    default:
+      // Unknown or deliberately skipped kinds (model_memory, ...) are ignored.
+      break;
+  }
+}
+
+/** Store (or clear, with null) one model's progress and push it as `event: progress`. */
+function liveSetProgress(model: string, progress: LiveProgress | null) {
+  if (progress) liveHub.progress.set(model, progress);
+  else if (!liveHub.progress.delete(model)) return; // nothing to clear
+  liveBroadcast("progress", { model, progress });
+}
+
+/**
+ * Open the router's /models/sse feed, fetch the model list, and read the feed
+ * until it ends. Any failure goes through liveRouterFailed, which retries.
+ */
+async function liveConnect() {
+  if (!LLAMA_SERVER || liveHub.feed) return;
+  const feed = new AbortController();
+  liveHub.feed = feed;
+
+  let upstream: Response;
+  try {
+    upstream = await fetch(new URL("/models/sse", LLAMA_SERVER), {
+      signal: feed.signal,
+      headers: { accept: "text/event-stream" },
+    });
+    if (!upstream.ok || !upstream.body) throw new Error(`router answered ${upstream.status} for /models/sse`);
+  } catch (err) {
+    return liveRouterFailed(feed, err instanceof Error ? err.message : String(err));
+  }
+  if (liveHub.feed !== feed) return;
+
+  liveHub.router = { ok: true };
+  liveBroadcast("router", liveHub.router);
+  void liveRefreshModels();
+
+  // Split the feed into SSE frames: lines up to a blank line, with an
+  // optional `event:` name and one or more `data:` lines.
+  const reader = upstream.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "";
+  let event = "";
+  let data: string[] = [];
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += value;
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, nl).replace(/\r$/, "");
+        buf = buf.slice(nl + 1);
+        if (line === "") {
+          if (data.length && liveHub.feed === feed) liveOnRouterEvent(event, data.join("\n"));
+          event = "";
+          data = [];
+        } else if (line.startsWith("event:")) {
+          event = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          data.push(line.slice(5).replace(/^ /, ""));
+        }
+        // Comments (":") and other fields are ignored.
+      }
+    }
+    liveRouterFailed(feed, "router closed the /models/sse feed");
+  } catch (err) {
+    liveRouterFailed(feed, err instanceof Error ? err.message : String(err));
+  }
+}
+
+/**
+ * GET /api/live/stream — the Models page's single live feed, served by the hub.
+ * Answers:
+ *   200 (text/event-stream)   named events: `router`, `models`, `progress`,
+ *                             `removed`, `metrics` (see the hub notes above)
+ *   503 {error:"not configured"}  --llama-server / LLAMA_SERVER is unset
+ *
+ * On connect the browser first gets what the hub already knows (latest
+ * `router`, `models`, one `progress` per busy model, latest `metrics`), then
+ * live events as they happen. Router trouble arrives as `router` {error}
+ * instead of an HTTP error, so the stream itself stays open.
+ */
+function handleLiveStream(res: http.ServerResponse) {
+  if (!LLAMA_SERVER) return sendError(res, 503, "not configured");
+  res.writeHead(200, {
+    "content-type": "text/event-stream",
+    "cache-control": "no-cache, no-transform",
+    "connection": "keep-alive",
+    "x-accel-buffering": "no",
+  });
+  // Flush the headers at once so the browser knows the stream is open.
+  res.write(": connected\n\n");
+  // Catch this browser up before it joins, so it never sees a state twice.
+  if (liveHub.router) liveSend(res, "router", liveHub.router);
+  if (liveHub.models) liveSend(res, "models", { models: liveHub.models, at: Date.now() });
+  for (const [model, progress] of liveHub.progress) liveSend(res, "progress", { model, progress });
+  if (liveHub.metrics) liveSend(res, "metrics", liveHub.metrics);
+  if (res.destroyed) return;
+  liveHubJoin(res);
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown) {
@@ -1291,6 +1656,8 @@ const server = http.createServer((req, res) => {
       return void handleLiveSlots(res, url);
     case "/api/live/models-sse":
       return void handleLiveModelsSse(res);
+    case "/api/live/stream":
+      return handleLiveStream(res);
     default:
       return serveDashboard(res, url.pathname);
   }

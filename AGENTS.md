@@ -7,6 +7,7 @@ Notes for coding agents working on llama-monitoring. Read this before changing c
 A small Node.js server plus a browser dashboard that reads llama.cpp server logs (JSONL) and shows performance, requests, cache, memory and errors. It also proxies live data from a llama.cpp router for the Models page.
 
 - `backend/index.ts`: the server. It watches the live log, copies complete lines into capped shard files, serves the API and the built dashboard. Start-up options are listed by `npm start -- --help`.
+  - It checks the live log file every second. While at least one browser is connected to `/api/live/stream`, it keeps one connection to the router's `/models/sse`, reads router metrics every `--live-interval-ms` (default 3000), and pushes `models`, `metrics`, `progress`, `removed` and `router` events over that stream. The Models page updates numbers and statuses in place instead of rebuilding, so open rows and lists stay open.
 - `shared/parser.ts`: turns one log line into one event (timing, request, cache, memory, error, ...). Used by the dashboard.
 - `frontend/`: the dashboard (`index.html`, `main.ts`, `style.css`), built by Vite into `dist/`.
 - `test/`: parser, stitch and stream tests. The parser test uses the small fixture in `test/fixtures/`.

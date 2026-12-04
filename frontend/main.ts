@@ -4,6 +4,7 @@
 //   GET /api/files            -> pick a file
 //   GET /api/file?offset=&limit=  -> page through the file (no polling)
 //   GET /api/stream?name=     -> SSE, pushes appended lines live
+//   GET /api/live/stream      -> SSE, the Models page's live router feed
 //
 // Every line goes through parse() from ../shared/parser.ts; the panels below
 // are pure functions of the resulting event list, so a live line and a paged
@@ -12,6 +13,7 @@
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import { parse, type LogEvent, type MemoryBreakdown } from "../shared/parser.js";
+import type { LiveDetail, LiveModel } from "../shared/live.js";
 
 // ---------------------------------------------------------------------------
 // State
@@ -1107,171 +1109,150 @@ function markDirty() {
 }
 
 // ---------------------------------------------------------------------------
-// Live page: the model LIST arrives over the router's status stream
-// (SSE, /api/live/models-sse); each status event triggers one re-fetch of
-// /api/live/models for the authoritative list. The per-model NUMBERS are
-// still fetched on a timer, because they are live gauges, not events.
+// Live page: everything arrives over one stream from the monitor
+// (SSE, /api/live/stream). The monitor talks to the router and reads its
+// numbers on its own timer; the page only listens:
+//   `models`  {models, at}       the whole list; the page redraws the list
+//   `metrics` {at, models:{id: detail}}  numbers, written into the existing
+//                                model cards in place (nothing is rebuilt)
+//   `router`  {ok:true}|{error}  shows / clears the offline banner
+//   `progress` {model, progress|null}  download / load progress, written into
+//                                that model's fleet status cell in place
+//   `removed` {model}            that model's row, args row and card go away
+// Event names the page does not know are ignored, so the monitor can add
+// new ones without breaking an open page.
 // The router may be down or not configured at all; both are shown as a
 // plain message instead of an error, and the connection keeps retrying.
 // ---------------------------------------------------------------------------
 
-type LiveModel = {
-  id: string;
-  status?: {
-    value?: string;
-    failed?: boolean;
-    exit_code?: number;
-    args?: string[];
-    preset?: string;
-  };
-  architecture?: { input_modalities?: string[]; output_modalities?: string[] };
-  meta?: { n_params?: number; size?: number; ftype?: string; n_ctx?: number };
-};
-
-type LiveDetail = {
-  gen: number | null;
-  prompt: number | null;
-  draft: number | null;
-  ctxMax: number | null;
-  processing: number | null;
-  deferred: number | null;
-};
+/** What a model is busy with, as the monitor pushes it in `progress`. */
+type LiveProgress =
+  | { kind: "loading"; current: unknown; stages: unknown[]; value: number }
+  | { kind: "downloading"; done: number; total: number };
 
 const liveState = {
   models: [] as LiveModel[],
   detail: new Map<string, LiveDetail>(),
+  // Per model: the latest progress; absent once it has settled.
+  progress: new Map<string, LiveProgress>(),
   error: null as string | null,
-  // Model ids whose args detail row is expanded. Kept across re-renders so
-  // the 5s metrics refresh doesn't collapse a row the user opened.
+  // Model ids whose args detail row is expanded. Kept so a new model list
+  // (which redraws the table) doesn't collapse a row the user opened.
   openArgs: new Set<string>(),
 };
-
-// The proxy answers 503 {error:"not configured"} when --llama-server is unset
-// and 502 {error:"router not reachable: ..."} when the router is down or slow.
-// Both are states to display, not exceptions to log.
-class LiveApiError extends Error {}
-
-async function liveFetch(url: string, kind: "json" | "text"): Promise<unknown> {
-  const res = await fetch(url);
-  if (!res.ok) {
-    const body = (await res.json().catch(() => null)) as { error?: string } | null;
-    const message = body?.error ?? `GET ${url} -> ${res.status}`;
-    if (res.status === 503 || res.status === 502) throw new LiveApiError(message);
-    throw new Error(message);
-  }
-  return kind === "text" ? (await res.text()) : (await res.json());
-}
-
-/** Parse Prometheus text into name -> value, ignoring HELP/TYPE and labels. */
-function parsePrometheus(text: string): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const line of text.split("\n")) {
-    if (!line || line.startsWith("#")) continue;
-    const m = line.match(/^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+(-?[0-9.eE+]+)\s*$/);
-    if (!m) continue;
-    const v = Number(m[2]);
-    if (Number.isFinite(v)) out[m[1]] = v;
-  }
-  return out;
-}
-
-function liveDetailFrom(model: LiveModel, metricsText: string): LiveDetail {
-  const m = parsePrometheus(metricsText);
-  // The router namespaces every metric with "llamacpp:", so the parsed keys
-  // carry that prefix; look them up by the full name.
-  const draft = m["llamacpp:spec_decode_num_draft_tokens_total"] ?? 0;
-  const accepted = m["llamacpp:spec_decode_num_accepted_tokens_total"] ?? 0;
-  return {
-    gen: m["llamacpp:predicted_tokens_seconds"] ?? null,
-    prompt: m["llamacpp:prompt_tokens_seconds"] ?? null,
-    draft: draft > 0 ? accepted / draft : null,
-    ctxMax: m["llamacpp:n_tokens_max"] ?? null,
-    processing: m["llamacpp:requests_processing"] ?? null,
-    deferred: m["llamacpp:requests_deferred"] ?? null,
-  };
-}
 
 function isLiveFailed(m: LiveModel): boolean {
   return m.status?.failed === true || m.status?.value === "failed";
 }
 
-// The model list arrives over SSE, but the per-model numbers (metrics) are
-// live gauges, so they stay on a timer.
-const LIVE_METRICS_MS = 5000;
-const LIVE_SSE_RETRY_MS = 3000;
-let liveTimer: number | null = null; // metrics timer
-let liveBusy = false; // a slow metrics pass is still running; skip this tick
+const LIVE_STREAM_RETRY_MS = 3000;
 let liveSource: EventSource | null = null;
-let liveSseRetry: number | null = null;
-let liveListPending = false; // a list re-fetch is already running
-let liveListQueued = false; // an event arrived while that re-fetch ran
+let liveRetry: number | null = null;
+let liveUpdatedAt: number | null = null; // monitor time of the latest list or numbers
 
-/** Fetch the authoritative model list and re-render. */
-async function liveFetchModels() {
+/** Read one SSE message's JSON body; a malformed one is ignored (null). */
+function liveData<T>(e: Event): T | null {
   try {
-    const body = (await liveFetch("/api/live/models", "json")) as { models?: LiveModel[] };
-    liveState.models = body.models ?? [];
-    liveState.error = null;
-  } catch (err) {
-    liveState.error = err instanceof Error ? err.message : String(err);
-    liveState.models = [];
-    liveState.detail.clear();
+    return JSON.parse((e as MessageEvent<string>).data) as T;
+  } catch {
+    return null;
   }
+}
+
+/** A new model list: redraw the list (open rows stay open via openArgs). */
+function liveOnModels(e: Event) {
+  const body = liveData<{ models?: LiveModel[]; at?: number }>(e);
+  if (!body) return;
+  liveState.models = body.models ?? [];
+  liveState.error = null;
+  // Numbers for models that are no longer loaded would never be refreshed.
+  const loaded = new Set(liveState.models.filter((m) => m.status?.value === "loaded").map((m) => m.id));
+  for (const id of [...liveState.detail.keys()]) if (!loaded.has(id)) liveState.detail.delete(id);
+  const known = new Set(liveState.models.map((m) => m.id));
+  for (const id of [...liveState.progress.keys()]) if (!known.has(id)) liveState.progress.delete(id);
+  liveUpdatedAt = body.at ?? Date.now();
   renderLive();
 }
 
-/** Refresh the per-model numbers for every loaded model. */
-async function liveRefreshMetrics() {
-  if (liveBusy || liveState.error) return;
-  liveBusy = true;
-  try {
-    const loaded = liveState.models.filter((m) => m.status?.value === "loaded");
-    await Promise.all(
-      loaded.map(async (m) => {
-        const q = encodeURIComponent(m.id);
-        try {
-          // The router 400s /metrics and /slots without the model name, so
-          // both are fetched per model; a failure here keeps the previous
-          // numbers (or shows "—") rather than blanking the whole page.
-          const metricsText = (await liveFetch(`/api/live/metrics?model=${q}`, "text")) as string;
-          liveState.detail.set(m.id, liveDetailFrom(m, metricsText));
-        } catch {
-          // keep whatever we had last time
-        }
-      })
-    );
-    for (const id of [...liveState.detail.keys()]) {
-      if (!loaded.some((m) => m.id === id)) liveState.detail.delete(id);
-    }
-  } finally {
-    liveBusy = false;
-    renderLive();
+/** The fleet row (and its args row) for one model, or null. */
+function liveFleetRow(id: string): HTMLElement | null {
+  for (const row of document.querySelectorAll<HTMLElement>("#live-fleet-body tr[data-model]")) {
+    if (row.dataset.model === id) return row;
+  }
+  return null;
+}
+
+/** Progress for one model: rewrite only its status cell, nothing else. */
+function liveOnProgress(e: Event) {
+  const body = liveData<{ model?: string; progress?: LiveProgress | null }>(e);
+  if (!body?.model) return;
+  if (body.progress) liveState.progress.set(body.model, body.progress);
+  else liveState.progress.delete(body.model);
+  if (liveState.error) return;
+  const m = liveState.models.find((x) => x.id === body.model);
+  const cell = liveFleetRow(body.model)?.querySelector<HTMLElement>("td.status");
+  if (!m || !cell) return; // not in the list yet; the next `models` draws it
+  const { cls, label } = liveStatusOf(m);
+  cell.className = `status ${cls}`;
+  cell.textContent = label;
+}
+
+/** A model left the router: drop its row, args row and card right away. */
+function liveOnRemoved(e: Event) {
+  const body = liveData<{ model?: string }>(e);
+  if (!body?.model) return;
+  const id = body.model;
+  liveState.models = liveState.models.filter((m) => m.id !== id);
+  liveState.detail.delete(id);
+  liveState.progress.delete(id);
+  liveState.openArgs.delete(id);
+  if (liveState.error) return;
+  const row = liveFleetRow(id);
+  if (row) {
+    const next = row.nextElementSibling;
+    if (next?.classList.contains("lv-args-row")) next.remove();
+    row.remove();
+  }
+  for (const card of document.querySelectorAll<HTMLElement>("#live-models [data-model]")) {
+    if (card.dataset.model === id) card.remove();
+  }
+  if (liveState.models.length === 0) {
+    $("live-fleet-body").innerHTML = `<tr><td colspan="7" class="empty">no models in the router</td></tr>`;
+  }
+  liveSetCounts();
+  // The setup card is read off one model; redraw it only if none is left to
+  // read, otherwise just correct its model count (so an open flags list stays).
+  if (!liveSetupSource()) renderLiveSetup();
+  else {
+    const n = liveState.models.length;
+    $("live-setup-meta").textContent = `shared preset · ${n} model${n === 1 ? "" : "s"}`;
   }
 }
 
-/**
- * A status event means the list may have changed, so re-fetch it once.
- * Events can arrive in bursts (the router pushes one per model on startup),
- * so while a re-fetch is running, extra events just set a flag and a single
- * follow-up re-fetch happens when the current one finishes.
- */
-function liveOnStatusEvent() {
-  if (liveListPending) {
-    liveListQueued = true;
-    return;
+/** New numbers: write them into the existing model cards, nothing else. */
+function liveOnMetrics(e: Event) {
+  const body = liveData<{ at?: number; models?: Record<string, LiveDetail> }>(e);
+  if (!body) return;
+  liveState.detail = new Map(Object.entries(body.models ?? {}));
+  if (liveState.error) return; // the banner is up; nothing to write into
+  for (const card of document.querySelectorAll<HTMLElement>("#live-models [data-model]")) {
+    const m = liveState.models.find((x) => x.id === card.dataset.model);
+    if (m) fillLiveCard(card, m);
   }
-  liveListPending = true;
-  void (async () => {
-    try {
-      await liveFetchModels();
-    } finally {
-      liveListPending = false;
-      if (liveListQueued) {
-        liveListQueued = false;
-        void liveOnStatusEvent();
-      }
-    }
-  })();
+  liveSetUpdated(body.at ?? Date.now());
+}
+
+/** Router state: an error shows the offline banner, ok clears it. */
+function liveOnRouter(e: Event) {
+  const body = liveData<{ ok?: boolean; error?: string }>(e);
+  if (!body) return;
+  if (body.error) {
+    liveState.error = body.error;
+    renderLive();
+  } else if (liveState.error) {
+    // The monitor follows `router` {ok} with a fresh `models`, which redraws.
+    liveState.error = null;
+  }
 }
 
 function closeLiveSource() {
@@ -1281,53 +1262,98 @@ function closeLiveSource() {
   }
 }
 
-function startLiveSse() {
-  closeLiveSource();
-  if (liveSseRetry != null) {
-    clearTimeout(liveSseRetry);
-    liveSseRetry = null;
-  }
-  const source = new EventSource("/api/live/models-sse");
+function startLiveStream() {
+  stopLiveStream();
+  const source = new EventSource("/api/live/stream");
   liveSource = source;
-  source.addEventListener("model_status", liveOnStatusEvent);
+  let opened = false;
+  // Only these names are listened for; any other event is ignored.
+  source.addEventListener("models", liveOnModels);
+  source.addEventListener("metrics", liveOnMetrics);
+  source.addEventListener("router", liveOnRouter);
+  source.addEventListener("progress", liveOnProgress);
+  source.addEventListener("removed", liveOnRemoved);
+  // The monitor resends every current progress on connect; a model that
+  // settled while the page was disconnected must not keep its old one.
+  liveState.progress.clear();
   source.onopen = () => {
-    // The stream is (re)established. The router is quiet while the fleet is
-    // stable, so after a reconnect no event may ever come: clear the
-    // reconnect banner and re-sync the list ourselves.
+    opened = true;
+    // The monitor sends the current router state, list and numbers on
+    // connect, so the banner only needs clearing here.
     if (liveState.error) {
       liveState.error = null;
-      void liveFetchModels();
+      renderLive();
     }
   };
   source.onerror = () => {
-    // EventSource reconnects by itself, but the proxy ends the stream when
-    // the router is down, so it would sit silent; close it and retry on our
-    // own so the banner reflects reality and the retry is predictable.
+    // EventSource would retry on its own, but on its own schedule and
+    // silently; close it and retry every few seconds with the banner up.
+    if (liveSource !== source) return;
     closeLiveSource();
-    liveState.error = "router status stream lost — reconnecting";
+    liveState.error = "monitor live stream lost — reconnecting";
     renderLive();
-    liveSseRetry = window.setTimeout(startLiveSse, LIVE_SSE_RETRY_MS);
+    if (!opened) void liveExplainRefusal();
+    liveRetry = window.setTimeout(startLiveStream, LIVE_STREAM_RETRY_MS);
   };
 }
 
-function startLivePolling() {
-  stopLivePolling();
-  startLiveSse();
-  void liveFetchModels(); // initial list, don't wait for the first event
-  liveRefreshMetrics();
-  liveTimer = window.setInterval(liveRefreshMetrics, LIVE_METRICS_MS);
+/**
+ * The stream was refused before it opened. EventSource doesn't expose the
+ * answer, so ask once more with fetch: a 503 means the monitor has no
+ * --llama-server, which is shown as "not configured" rather than as lost.
+ * A 200 here is aborted at once; the regular retry reconnects.
+ */
+async function liveExplainRefusal() {
+  const ctrl = new AbortController();
+  try {
+    const res = await fetch("/api/live/stream", { signal: ctrl.signal });
+    if (res.status === 503) {
+      const body = (await res.json().catch(() => null)) as { error?: string } | null;
+      if (liveSource == null && body?.error) {
+        liveState.error = body.error === "not configured" ? "router not configured" : body.error;
+        renderLive();
+      }
+    }
+  } catch {
+    // monitor unreachable: the "lost" banner already says so
+  } finally {
+    ctrl.abort();
+  }
 }
 
-function stopLivePolling() {
-  if (liveTimer != null) {
-    clearInterval(liveTimer);
-    liveTimer = null;
-  }
-  if (liveSseRetry != null) {
-    clearTimeout(liveSseRetry);
-    liveSseRetry = null;
+function stopLiveStream() {
+  if (liveRetry != null) {
+    clearTimeout(liveRetry);
+    liveRetry = null;
   }
   closeLiveSource();
+}
+
+/**
+ * The fleet header: model count and the time of the monitor's latest data
+ * (pass `at` to record a newer time; without it the last one is reused).
+ */
+function liveSetUpdated(at?: number) {
+  if (at != null) liveUpdatedAt = at;
+  const n = liveState.models.length;
+  const when =
+    liveUpdatedAt != null
+      ? new Date(liveUpdatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+      : "—";
+  $("live-fleet-meta").textContent = `${fmtNum(n)} models · updated ${when}`;
+}
+
+/** Expand or collapse one fleet row's args in place (nothing is redrawn). */
+function liveToggleRow(row: HTMLElement) {
+  const id = row.dataset.model!;
+  const open = !liveState.openArgs.has(id);
+  if (open) liveState.openArgs.add(id);
+  else liveState.openArgs.delete(id);
+  row.setAttribute("aria-expanded", String(open));
+  const icon = row.querySelector(".lv-expand");
+  if (icon) icon.textContent = open ? "▾" : "▸";
+  const next = row.nextElementSibling as HTMLElement | null;
+  if (next?.classList.contains("lv-args-row")) next.hidden = !open;
 }
 
 // Split the raw argv into readable entries. The first token is the binary
@@ -1502,6 +1528,53 @@ function renderLiveSetup() {
     `</details>`;
 }
 
+/** The summary counts and the fleet header, from the current list. */
+function liveSetCounts() {
+  const models = liveState.models;
+  const loaded = models.filter((m) => m.status?.value === "loaded").length;
+  const failed = models.filter(isLiveFailed).length;
+  $("lv-total").textContent = fmtNum(models.length);
+  $("lv-loaded").textContent = fmtNum(loaded);
+  $("lv-unloaded").textContent = fmtNum(models.length - loaded - failed);
+  $("lv-failed").textContent = fmtNum(failed);
+  liveSetUpdated();
+}
+
+/** Two byte counts in the unit of the larger one, e.g. "187 / 209 MiB". */
+function fmtBytePair(done: number, total: number): string {
+  const [div, unit] =
+    total >= 1 << 30 ? [1 << 30, "GiB"] : total >= 1 << 20 ? [1 << 20, "MiB"] : [1 << 10, "KiB"];
+  const digits = unit === "GiB" ? 1 : 0;
+  return `${(done / div).toFixed(digits)} / ${(total / div).toFixed(digits)} ${unit}`;
+}
+
+/**
+ * The fleet status cell's class and text: progress while a model downloads
+ * or loads ("loading 50% · text_model", "downloading 45% · 187 / 209 MiB"),
+ * otherwise its plain status.
+ */
+function liveStatusOf(m: LiveModel): { cls: string; label: string } {
+  if (isLiveFailed(m)) {
+    return { cls: "failed", label: `failed${m.status?.exit_code != null ? ` (exit ${m.status.exit_code})` : ""}` };
+  }
+  const p = liveState.progress.get(m.id);
+  if (p?.kind === "loading") {
+    const pct = Math.round(Math.min(1, Math.max(0, p.value)) * 100);
+    // `current` is the stage name, or its index into `stages`.
+    const stage =
+      typeof p.current === "string" ? p.current
+      : typeof p.current === "number" && typeof p.stages[p.current] === "string" ? (p.stages[p.current] as string)
+      : "";
+    return { cls: "busy", label: `loading ${pct}%${stage ? ` · ${stage}` : ""}` };
+  }
+  if (p?.kind === "downloading") {
+    const pct = p.total > 0 ? `${Math.round((p.done / p.total) * 100)}% · ` : "";
+    return { cls: "busy", label: `downloading ${pct}${p.total > 0 ? fmtBytePair(p.done, p.total) : fmtBytes(p.done)}` };
+  }
+  const value = m.status?.value ?? "unknown";
+  return { cls: value === "loaded" ? "loaded" : "unloaded", label: value };
+}
+
 function renderLive() {
   const offline = $("live-offline");
   const summary = $("live-summary");
@@ -1524,14 +1597,7 @@ function renderLive() {
   renderLiveSetup();
 
   const models = liveState.models;
-  const loaded = models.filter((m) => m.status?.value === "loaded").length;
-  const failed = models.filter(isLiveFailed).length;
-  $("lv-total").textContent = fmtNum(models.length);
-  $("lv-loaded").textContent = fmtNum(loaded);
-  $("lv-unloaded").textContent = fmtNum(models.length - loaded - failed);
-  $("lv-failed").textContent = fmtNum(failed);
-  $("live-fleet-meta").textContent =
-    `${fmtNum(models.length)} models · updated ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`;
+  liveSetCounts();
 
   const body = $("live-fleet-body") as HTMLTableSectionElement;
   if (models.length === 0) {
@@ -1540,11 +1606,7 @@ function renderLive() {
     body.innerHTML = models
       .map((m) => {
         const failed = isLiveFailed(m);
-        const value = m.status?.value ?? "unknown";
-        const cls = failed ? "failed" : value === "loaded" ? "loaded" : "unloaded";
-        const label = failed
-          ? `failed${m.status?.exit_code != null ? ` (exit ${m.status.exit_code})` : ""}`
-          : value;
+        const { cls, label } = liveStatusOf(m);
         const args = m.status?.args ?? [];
         const open = liveState.openArgs.has(m.id);
         // The per-row expand shows only this model's own config. The
@@ -1585,25 +1647,33 @@ function renderLive() {
   const tpl = $("live-model-card") as HTMLTemplateElement;
   modelsWrap.innerHTML = "";
   for (const m of models.filter((x) => x.status?.value === "loaded")) {
-    const card = tpl.content.cloneNode(true) as DocumentFragment;
-    const d = liveState.detail.get(m.id);
+    const frag = tpl.content.cloneNode(true) as DocumentFragment;
+    const card = frag.firstElementChild as HTMLElement;
+    // Marked with its model so a metrics event can find and fill it in place.
+    card.dataset.model = m.id;
     card.querySelector(".lv-model-name")!.textContent = m.id;
     const metaBits: string[] = [];
     if (m.meta?.ftype) metaBits.push(m.meta.ftype);
     if (m.meta?.n_ctx != null) metaBits.push(`ctx ${fmtNum(m.meta.n_ctx)}`);
     card.querySelector(".lv-model-meta")!.textContent = metaBits.join(" · ");
-    card.querySelector(".lv-gen")!.textContent = d?.gen != null ? d.gen.toFixed(1) : "—";
-    card.querySelector(".lv-prompt")!.textContent =
-      d?.prompt != null ? Math.round(d.prompt).toLocaleString("en-US") : "—";
-    card.querySelector(".lv-draft")!.textContent = d?.draft != null ? (d.draft * 100).toFixed(0) + "%" : "—";
-    card.querySelector(".lv-ctx")!.textContent =
-      d?.ctxMax != null
-        ? fmtNum(d.ctxMax) + (m.meta?.n_ctx != null ? ` / ${fmtNum(m.meta.n_ctx)}` : "")
-        : "—";
-    card.querySelector(".lv-req")!.textContent =
-      d?.processing != null ? `${d.processing} / ${d.deferred ?? 0}` : "—";
-    modelsWrap.appendChild(card);
+    fillLiveCard(card, m);
+    modelsWrap.appendChild(frag);
   }
+}
+
+/** Write one model's latest numbers into its card (text only, in place). */
+function fillLiveCard(card: HTMLElement, m: LiveModel) {
+  const d = liveState.detail.get(m.id);
+  card.querySelector(".lv-gen")!.textContent = d?.gen != null ? d.gen.toFixed(1) : "—";
+  card.querySelector(".lv-prompt")!.textContent =
+    d?.prompt != null ? Math.round(d.prompt).toLocaleString("en-US") : "—";
+  card.querySelector(".lv-draft")!.textContent = d?.draft != null ? (d.draft * 100).toFixed(0) + "%" : "—";
+  card.querySelector(".lv-ctx")!.textContent =
+    d?.ctxMax != null
+      ? fmtNum(d.ctxMax) + (m.meta?.n_ctx != null ? ` / ${fmtNum(m.meta.n_ctx)}` : "")
+      : "—";
+  card.querySelector(".lv-req")!.textContent =
+    d?.processing != null ? `${d.processing} / ${d.deferred ?? 0}` : "—";
 }
 
 // ---------------------------------------------------------------------------
@@ -1647,23 +1717,21 @@ async function init() {
       for (const [name, el] of Object.entries(pages)) el.hidden = name !== page;
       // Resize charts when the performance page becomes visible.
       if (page === "performance") resizeCharts();
-      // The Live page polls the router; poll only while it is the visible
-      // page, so a hidden page costs nothing.
-      if (page === "live") startLivePolling();
-      else stopLivePolling();
+      // The Live page listens to the monitor's live stream only while it is
+      // the visible page, so a hidden page costs nothing (and the monitor
+      // stops polling the router once no page is listening).
+      if (page === "live") startLiveStream();
+      else stopLiveStream();
     });
   });
 
   // The whole fleet row is the expand/collapse target (so it works without
-  // scrolling to a last column). The table is re-rendered every 5s, so the
-  // handler is delegated on the table body, which persists across re-renders.
+  // scrolling to a last column). The rows are redrawn when a new model list
+  // arrives, so the handler is delegated on the table body, which persists.
+  // Toggling only touches that row, so nothing else on the page closes.
   $("live-fleet-body").addEventListener("click", (e) => {
     const row = (e.target as HTMLElement).closest<HTMLElement>("tr.lv-has-args");
-    if (!row) return;
-    const id = row.dataset.model!;
-    if (liveState.openArgs.has(id)) liveState.openArgs.delete(id);
-    else liveState.openArgs.add(id);
-    renderLive();
+    if (row) liveToggleRow(row);
   });
   // Keyboard: Enter/Space on a focused row toggles it too.
   $("live-fleet-body").addEventListener("keydown", (e) => {
@@ -1671,19 +1739,16 @@ async function init() {
     const row = (e.target as HTMLElement).closest<HTMLElement>("tr.lv-has-args");
     if (!row) return;
     e.preventDefault();
-    const id = row.dataset.model!;
-    if (liveState.openArgs.has(id)) liveState.openArgs.delete(id);
-    else liveState.openArgs.add(id);
-    renderLive();
+    liveToggleRow(row);
   });
 
   makeCharts();
   resizeCharts();
   window.addEventListener("resize", resizeCharts);
 
-  // The Models page is the default tab, so start its router polling on load.
-  // (Switching away from it stops the polling, as before.)
-  startLivePolling();
+  // The Models page is the default tab, so start its live stream on load.
+  // (Switching away from it closes the stream.)
+  startLiveStream();
 
   try {
     state.files = await apiFiles();

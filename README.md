@@ -57,6 +57,7 @@ Arguments after `npm start --` reach the server; `npm start -- --help` lists the
 - `--shard-max-bytes <n>` — cap per shard, minimum 1 KB (env `SHARD_MAX_BYTES`, default 32 MB)
 - `--dist-dir <dir>` — folder with the built dashboard (env `DIST_DIR`, default `./dist`)
 - `--llama-server <url>` — base URL of the llama.cpp router, e.g. `http://192.168.1.76:9931`; the Models page reads its live models and metrics through it (env `LLAMA_SERVER`, default: disabled)
+- `--live-interval-ms <n>` — how often to read router metrics while a browser watches the Models page, minimum 100 (env `LIVE_INTERVAL_MS`, default 3000)
 
 To fill in the Models page, pass the router's address alongside the log file:
 

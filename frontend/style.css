@@ -302,6 +302,7 @@ table.live td.status {
 table.live td.status.loaded { color: var(--green); }
 table.live td.status.unloaded { color: var(--muted); }
 table.live td.status.failed { color: var(--red); }
+table.live td.status.busy { color: #f59e0b; }
 table.live tr.failed td {
   background: rgba(248, 113, 113, 0.05);
 }

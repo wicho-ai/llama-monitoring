@@ -112,17 +112,17 @@ async function main() {
     // Seed 5 lines and let the engine capture them, so the stream has a real
     // history to continue from (it should baseline at 5, not 0).
     writeLive([1, 2, 3, 4, 5]);
-    await wait(700); // let the 500ms watcher feed them
+    await wait(1500); // let the 1 s watcher feed them
 
     // Connect the stream, then feed the remaining 20 lines in small batches
     // with waits between them. The engine rotates around line 17 (the 1024 B
     // cap), which lands mid-stream, so the stream must walk forward across the
     // boundary and keep its line numbers contiguous.
-    const stream = collectSSE(3000);
+    const stream = collectSSE(7000);
     await wait(150); // let the socket connect and baseline
     for (let n = 6; n <= 25; n += 5) {
       writeLive([n, n + 1, n + 2, n + 3, n + 4]);
-      await wait(450);
+      await wait(1100); // a little over one 1 s watcher tick per batch
     }
     const got = await stream;
 
