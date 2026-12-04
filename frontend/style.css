@@ -154,10 +154,13 @@ select {
   grid-template-rows: auto 1fr;
 }
 
-/* Live page: the summary strip and the fleet table size to their content; the
-   per-model live cards (cloned into #live-models) fill the rest. */
+/* Live page: every row sizes to its content and the page grows with it (the
+   app area scrolls), instead of being squeezed to the window height. Squeezed,
+   the server setup card stayed short when its flags list opened and clipped
+   all but the first couple of flags on desktop. */
 #page-live {
   grid-template-rows: auto;
+  flex: none;
 }
 
 /* #live-models is a plain div holding one card per loaded model; as a direct
