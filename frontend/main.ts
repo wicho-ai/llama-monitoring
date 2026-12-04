@@ -1,18 +1,27 @@
 // llama-monitoring dashboard.
 //
 // Talks to the log server through the small API shape:
-//   GET /api/files            -> pick a file
-//   GET /api/file?offset=&limit=  -> page through the file (no polling)
-//   GET /api/stream?name=     -> SSE, pushes appended lines live
-//   GET /api/live/stream      -> SSE, the Models page's live router feed
+//   GET /api/files                  -> pick a file
+//   GET /api/overview?name=&model=  -> status tiles, charts, summaries, model list
+//   GET /api/requests?name=&model=  -> one page of the Requests table
+//   GET /api/events?name=&model=&kind= -> one page of the Logs list
+//   GET /api/stream?name=&mode=notify  -> SSE, `changed` when new lines land
+//   GET /api/live/stream            -> SSE, the Models page's live router feed
 //
-// Every line goes through parse() from ../shared/parser.ts; the panels below
-// are pure functions of the resulting event list, so a live line and a paged
-// line are indistinguishable to the UI.
+// The monitor parses the log and works out every number; the page holds only
+// what it shows (the overview and the table rows on screen), never the log.
 
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
-import { parse, type LogEvent, type MemoryBreakdown } from "../shared/parser.js";
+import type { LogEvent, MemoryBreakdown } from "../shared/parser.js";
+import type {
+  ModelGroup,
+  RequestRow,
+  RequestSummary,
+  StatusNumbers,
+  LogSummary,
+  IssueLevel,
+} from "../shared/views.js";
 import type { LiveDetail, LiveModel } from "../shared/live.js";
 
 // ---------------------------------------------------------------------------
@@ -20,63 +29,59 @@ import type { LiveDetail, LiveModel } from "../shared/live.js";
 // ---------------------------------------------------------------------------
 
 type FileEntry = { name: string; size: number; mtime: number };
-type RawLine = { type?: string; time?: number; level?: string; msg?: string; data?: unknown };
+
+/** What GET /api/overview answers (see backend/index.ts). Fields the page
+ *  does not know are ignored. */
+type Series = (number | null)[][];
+type Overview = {
+  name: string;
+  line: number;
+  model: string | null;
+  models: ModelGroup[];
+  status: StatusNumbers;
+  perf: { data: Series; points: number };
+  cache: { data: Series; created: number; restored: number; hitRate: number };
+  requests: {
+    data: Series;
+    total: number;
+    promptMedian: number | null;
+    firstTime?: number | null;
+    prefixReuse: { lcp: number; lru: number; rate: number | null };
+  };
+  cacheState: { data: Series; now: number | null; peak: number | null; limit: number | null };
+  requestSummary: RequestSummary;
+  logSummary: LogSummary;
+  memory: MemoryBreakdown | null;
+};
+
+/** One Logs list entry, as GET /api/events answers it. */
+type LogEntry = { line: number; time: number; kind: LogEvent["kind"]; level: IssueLevel; summary: string };
 
 const state = {
   files: [] as FileEntry[],
   file: null as string | null,
-  events: [] as LogEvent[],
-  lastStreamLine: 0,
-  loading: false,
-  done: false,
+  // Model filter: "" = all models, otherwise a key from the overview's models.
+  model: "",
+  overview: null as Overview | null,
 };
-
-let loadToken = 0; // guards against a slow load racing a newer one
 
 let dirty = false;
 let stream: EventSource | null = null;
 
-// Model filter: null = all models, otherwise a set of ports that share the
-// same model name. Every metric reads state through events().
-let activePorts: Set<number> | null = null;
-
-function events(): LogEvent[] {
-  if (activePorts == null) return state.events;
-  return state.events.filter((e) => e.port != null && activePorts!.has(e.port));
-}
-
-// The distinct models in the loaded file. Ports that share a model name are
-// grouped together; ports without a name are shown individually.
-function distinctModels(): { key: string; label: string; ports: number[] }[] {
-  const byPort = new Map<number, string>();
-  for (const ev of state.events) {
-    if (ev.kind !== "model" || (ev.action !== "spawn" && ev.action !== "loaded")) continue;
-    const port = ev.port ?? ev.portSpawn;
-    if (port == null) continue;
-    if (ev.name) byPort.set(port, ev.name);
-    else byPort.set(port, byPort.get(port) ?? "");
-  }
-  // Group by name; unnamed ports get their own group keyed by port.
-  const groups = new Map<string, { label: string; ports: number[] }>();
-  for (const [port, name] of [...byPort.entries()].sort((a, b) => a[0] - b[0])) {
-    const key = name || `port-${port}`;
-    if (!groups.has(key)) groups.set(key, { label: name || `port ${port}`, ports: [] });
-    groups.get(key)!.ports.push(port);
-  }
-  return [...groups.entries()].map(([key, g]) => ({ key, ...g }));
-}
-
-// Rebuild the model selector from the loaded file: "all models" first, then
-// one option per distinct model (grouped by name).
-function populateModelSelect() {
+// Rebuild the model selector from the overview's model list: "all models"
+// first, then one option per distinct model. Left alone when the list has not
+// changed, so a live refresh doesn't disturb an open selector.
+let modelOptionsKey = "";
+function populateModelSelect(models: ModelGroup[]) {
   const sel = $("model-select") as HTMLSelectElement;
-  sel.innerHTML =
-    `<option value="">all models</option>` +
-    distinctModels()
-      .map((m) => `<option value="${m.key}">${m.label}</option>`)
-      .join("");
-  activePorts = null;
-  sel.value = "";
+  const key = JSON.stringify(models.map((m) => [m.key, m.label]));
+  if (key !== modelOptionsKey) {
+    modelOptionsKey = key;
+    sel.innerHTML =
+      `<option value="">all models</option>` +
+      models.map((m) => `<option value="${escapeHtml(m.key)}">${escapeHtml(m.label)}</option>`).join("");
+  }
+  sel.value = state.model;
 }
 
 // ---------------------------------------------------------------------------
@@ -89,26 +94,73 @@ async function apiFiles(): Promise<FileEntry[]> {
   return res.json();
 }
 
-async function apiChunk(name: string, offset: number, limit: number): Promise<{ offset: number; lines: RawLine[] }> {
-  const res = await fetch(`/api/file?name=${encodeURIComponent(name)}&offset=${offset}&limit=${limit}`);
-  if (!res.ok) throw new Error(`GET /api/file -> ${res.status}`);
+/** GET a JSON view of the current file; `params` are added to name (and model). */
+async function apiView<T>(path: string, params: Record<string, string | number> = {}): Promise<T> {
+  const q = new URLSearchParams({ name: state.file ?? "" });
+  if (state.model) q.set("model", state.model);
+  for (const [k, v] of Object.entries(params)) q.set(k, String(v));
+  const res = await fetch(`${path}?${q}`);
+  if (!res.ok) throw new Error(`GET ${path} -> ${res.status}`);
   return res.json();
+}
+
+// Newest overview request wins: an older answer arriving late is dropped.
+let overviewSeq = 0;
+
+async function fetchOverview() {
+  if (state.file == null) return;
+  const seq = ++overviewSeq;
+  try {
+    const ov = await apiView<Overview>("/api/overview");
+    if (seq !== overviewSeq) return;
+    state.overview = ov;
+    // An unknown model (gone from the log) comes back as null: all models.
+    state.model = ov.model ?? "";
+    populateModelSelect(ov.models);
+    markDirty();
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+// Live refresh: at most one overview request (and one "what's newer" request
+// per table) per second, however many `changed` events arrive.
+const OVERVIEW_MIN_GAP_MS = 1000;
+let overviewTimer: number | null = null;
+let overviewLastAt = 0;
+
+function scheduleOverview() {
+  if (overviewTimer != null) return;
+  const wait = Math.max(0, overviewLastAt + OVERVIEW_MIN_GAP_MS - Date.now());
+  overviewTimer = window.setTimeout(() => {
+    overviewTimer = null;
+    overviewLastAt = Date.now();
+    void fetchOverview();
+    refreshTables();
+  }, wait);
+}
+
+function cancelScheduledOverview() {
+  if (overviewTimer != null) {
+    clearTimeout(overviewTimer);
+    overviewTimer = null;
+  }
 }
 
 function openStream(name: string) {
   closeStream();
-  const es = new EventSource(`/api/stream?name=${encodeURIComponent(name)}`);
-  es.addEventListener("line", (e) => {
+  // Notify mode: the monitor sends no lines, only `changed` {line} at most
+  // once per second when new lines have landed.
+  const es = new EventSource(`/api/stream?name=${encodeURIComponent(name)}&mode=notify`);
+  es.addEventListener("changed", (e) => {
+    let line = 0;
     try {
-      const payload = JSON.parse((e as MessageEvent).data) as { line: number } & RawLine;
-      if (payload.line <= state.lastStreamLine) return;
-      state.lastStreamLine = payload.line;
-      const ev = parse(JSON.stringify(payload));
-      if (ev) state.events.push(ev);
-      markDirty();
+      line = (JSON.parse((e as MessageEvent).data) as { line?: number }).line ?? 0;
     } catch {
-      // malformed event: skip
+      // malformed event: refresh anyway
     }
+    if (state.overview && line > 0 && line <= state.overview.line) return;
+    scheduleOverview();
   });
   es.onerror = () => {
     // EventSource retries on its own; nothing to do.
@@ -124,48 +176,31 @@ function closeStream() {
 }
 
 // ---------------------------------------------------------------------------
-// Load a file: page through to the end, then attach the stream.
+// Load a file: fetch its overview and the newest table pages, then listen
+// for changes.
 // ---------------------------------------------------------------------------
 
-const PAGE = 5000;
-
 async function loadFile(name: string) {
-  const token = ++loadToken;
   closeStream();
+  cancelScheduledOverview();
   state.file = name;
-  state.events = [];
-  state.lastStreamLine = 0;
-  state.loading = true;
-  state.done = false;
+  state.model = "";
+  state.overview = null;
+  modelOptionsKey = "";
+  populateModelSelect([]);
   markDirty();
+  await fetchOverview();
+  if (state.file !== name) return; // another file was picked meanwhile
+  loadTables();
+  openStream(name);
+}
 
-  try {
-    let offset = 0;
-    for (;;) {
-      if (token !== loadToken) return;
-      const chunk = await apiChunk(name, offset, PAGE);
-      if (token !== loadToken) return;
-      for (const line of chunk.lines) {
-        const ev = parse(JSON.stringify(line));
-        if (ev) state.events.push(ev);
-      }
-      offset = chunk.offset;
-      if (chunk.lines.length < PAGE) {
-        state.done = true;
-        break;
-      }
-      markDirty(); // progress
-    }
-    openStream(name);
-  } catch (err) {
-    console.error(err);
-  } finally {
-    if (token === loadToken) {
-      state.loading = false;
-      populateModelSelect();
-      markDirty();
-    }
-  }
+/** The model filter changed: refetch the overview and the tables. */
+async function selectModel(key: string) {
+  state.model = key;
+  cancelScheduledOverview();
+  await fetchOverview();
+  loadTables();
 }
 
 // ---------------------------------------------------------------------------
@@ -205,346 +240,6 @@ function fmtNum(n: number): string {
 }
 
 
-
-/**
- * Bin timing events into at most ~600 buckets and return uPlot aligned data:
- * [times[], genTps[], promptTps[]] where each series has the same length as
- * times. Missing values are null so the line has gaps rather than fake zeros.
- */
-function perfSeries(): { data: (number | null)[][]; points: number } {
-  const tps = events().filter(
-    (e): e is Extract<LogEvent, { kind: "timing" }> => e.kind === "timing" && (e.genTps != null || e.promptTps != null)
-  );
-  if (tps.length === 0) return { data: [[0], [null], [null]], points: 0 };
-
-  const t0 = tps[0].time;
-  const t1 = tps[tps.length - 1].time;
-  const span = Math.max(1, t1 - t0);
-  const N = Math.min(600, tps.length);
-  const binW = span / N;
-
-  const times: number[] = [];
-  const gen: (number | null)[] = [];
-  const prompt: (number | null)[] = [];
-
-  for (let b = 0; b < N; b++) {
-    const lo = t0 + b * binW;
-    const hi = t0 + (b + 1) * binW;
-    let gSum = 0, gN = 0, pSum = 0, pN = 0;
-    for (const ev of tps) {
-      if (ev.time < lo) continue;
-      if (ev.time >= hi) break;
-      if (ev.genTps != null) { gSum += ev.genTps; gN++; }
-      if (ev.promptTps != null) { pSum += ev.promptTps; pN++; }
-    }
-    times.push((lo + hi) / 2 / 1000);
-    gen.push(gN ? gSum / gN : null);
-    prompt.push(pN ? pSum / pN : null);
-  }
-  return { data: [times, gen, prompt], points: N };
-}
-
-/**
- * uPlot aligned data for the cache chart: cumulative created and restored
- * checkpoints over time, binned to at most ~600 points.
- */
-function cacheSeries(): { data: (number | null)[][]; created: number; restored: number } {
-  const cps = events().filter((e) => e.kind === "checkpoint");
-  if (cps.length === 0) return { data: [[0], [null], [null]], created: 0, restored: 0 };
-
-  const t0 = cps[0].time;
-  const t1 = cps[cps.length - 1].time;
-  const span = Math.max(1, t1 - t0);
-  const N = Math.min(600, cps.length);
-  const binW = span / N;
-
-  const times: number[] = [];
-  const created: (number | null)[] = [];
-  const restored: (number | null)[] = [];
-  let c = 0, r = 0;
-
-  for (let b = 0; b < N; b++) {
-    const lo = t0 + b * binW;
-    // Last bin is inclusive on the upper end so the final event (at t1) is counted.
-    const hi = b === N - 1 ? t1 + 1 : t0 + (b + 1) * binW;
-    for (const ev of cps) {
-      if (ev.time < lo) continue;
-      if (ev.time >= hi) break;
-      if (ev.action === "created") c++;
-      else r++;
-    }
-    times.push((lo + hi) / 2 / 1000);
-    created.push(c);
-    restored.push(r);
-  }
-  return { data: [times, created, restored], created: c, restored: r };
-}
-
-/**
- * uPlot aligned data for the requests chart: cumulative request count (left
- * axis) and average prompt tokens per request (right axis) over time, binned
- * to at most ~600 points. Also returns every prompt size seen, for the median.
- */
-function requestSeries(): { data: (number | null)[][]; total: number; promptTokens: number[] } {
-  const reqs = events().filter(
-    (e): e is Extract<LogEvent, { kind: "request" }> => e.kind === "request"
-  );
-  if (reqs.length === 0) return { data: [[0], [null], [null]], total: 0, promptTokens: [] };
-
-  const t0 = reqs[0].time;
-  const t1 = reqs[reqs.length - 1].time;
-  const span = Math.max(1, t1 - t0);
-  const N = Math.min(600, reqs.length);
-  const binW = span / N;
-
-  const times: number[] = [];
-  const count: (number | null)[] = [];
-  const tokens: (number | null)[] = [];
-  let c = 0;
-
-  for (let b = 0; b < N; b++) {
-    const lo = t0 + b * binW;
-    const hi = t0 + (b + 1) * binW;
-    const lastBin = b === N - 1;
-    let tokSum = 0, tokN = 0;
-    for (const ev of reqs) {
-      if (ev.time < lo) continue;
-      // The last bin is inclusive of its right edge: the newest request sits
-      // exactly at t1 (the right edge) and [lo, hi) would drop it.
-      if (lastBin ? ev.time > hi : ev.time >= hi) break;
-      c++;
-      if (ev.promptTokens != null) { tokSum += ev.promptTokens; tokN++; }
-    }
-    times.push((lo + hi) / 2 / 1000);
-    count.push(c);
-    tokens.push(tokN ? tokSum / tokN : null);
-  }
-  return {
-    data: [times, count, tokens],
-    total: c,
-    promptTokens: reqs.map((r) => r.promptTokens).filter((t): t is number => t != null),
-  };
-}
-
-// One row in the per-request table: a "new prompt" line opens a request, the
-// timing lines that follow it (prompt eval / eval / total time / draft
-// acceptance) fill in the numbers, and the "stop processing" line closes it.
-// The task id is not a reliable key (it resets to 0 in single-slot runs), so
-// requests are stitched in file order: each request takes the timing events
-// between its "new prompt" and its "stop processing".
-type RequestRow = {
-  index: number;
-  time: number;
-  promptTokens?: number;
-  nCtxSlot?: number;
-  prefillTps?: number;
-  prefillMs?: number;
-  genTps?: number;
-  genTokens?: number;
-  totalMs?: number;
-  draftAcceptance?: number;
-  done: boolean;
-  truncated: boolean;
-};
-
-function requestRows(): RequestRow[] {
-  const evs = events();
-  const N = evs.length;
-  const rows: RequestRow[] = [];
-  let cur: RequestRow | null = null;
-  let i = 0;
-  let idx = 0;
-  while (i < N) {
-    const ev = evs[i];
-    if (ev.kind === "request") {
-      cur = {
-        index: ++idx,
-        time: ev.time,
-        promptTokens: ev.promptTokens,
-        nCtxSlot: ev.nCtxSlot,
-        done: false,
-        truncated: false,
-      };
-      rows.push(cur);
-      i++;
-      continue;
-    }
-    if (ev.kind === "timing" && cur) {
-      if (ev.promptTps != null) { cur.prefillTps = ev.promptTps; }
-      if (ev.genTps != null) { cur.genTps = ev.genTps; cur.genTokens = ev.nTokens; }
-      if (ev.totalMs != null) { cur.totalMs = ev.totalMs; }
-      if (ev.draftAcceptance != null) { cur.draftAcceptance = ev.draftAcceptance; }
-      i++;
-      continue;
-    }
-    if (ev.kind === "requestDone" && cur) {
-      cur.done = true;
-      cur.truncated = ev.truncated;
-      cur = null;
-      i++;
-      continue;
-    }
-    i++;
-  }
-  return rows;
-}
-
-/**
- * Summary of the per-request rows: counts and medians of the numeric columns.
- * Medians are taken over the rows that actually have a value for that column
- * (a request with no closing timing block contributes nothing to it).
- */
-function requestSummary(rows: RequestRow[]): {
-  total: number;
-  done: number;
-  truncated: number;
-  promptMedian?: number;
-  prefillMedian?: number;
-  genMedian?: number;
-  draftMedian?: number;
-  totalMedian?: number;
-} {
-  const med = (vals: number[]) => median(vals);
-  return {
-    total: rows.length,
-    done: rows.filter((r) => r.done).length,
-    truncated: rows.filter((r) => r.truncated).length,
-    promptMedian: med(rows.map((r) => r.promptTokens).filter((v): v is number => v != null)),
-    prefillMedian: med(rows.map((r) => r.prefillTps).filter((v): v is number => v != null)),
-    genMedian: med(rows.map((r) => r.genTps).filter((v): v is number => v != null)),
-    draftMedian: med(rows.map((r) => r.draftAcceptance).filter((v): v is number => v != null)),
-    totalMedian: med(rows.map((r) => r.totalMs).filter((v): v is number => v != null)),
-  };
-}
-
-/**
- * uPlot aligned data for the prompt cache chart: MiB used over time (step
- * line: the last reported value in each bin), binned to at most ~600 points.
- * Also returns the latest value, the peak and the limit from the state lines.
- */
-function cacheStateSeries(): { data: (number | null)[][]; now?: number; peak?: number; limit?: number } {
-  const cs = events().filter(
-    (e): e is Extract<LogEvent, { kind: "cacheState" }> => e.kind === "cacheState"
-  );
-  if (cs.length === 0) return { data: [[0], [null]] };
-
-  let now: number | undefined;
-  let peak: number | undefined;
-  let limit: number | undefined;
-  for (const ev of cs) {
-    now = ev.usedMib;
-    if (peak == null || ev.usedMib > peak) peak = ev.usedMib;
-    if (ev.limitMib != null) limit = ev.limitMib;
-  }
-
-  const t0 = cs[0].time;
-  const t1 = cs[cs.length - 1].time;
-  const span = Math.max(1, t1 - t0);
-  const N = Math.min(600, cs.length);
-  const binW = span / N;
-
-  const times: number[] = [];
-  const used: (number | null)[] = [];
-  for (let b = 0; b < N; b++) {
-    const lo = t0 + b * binW;
-    const hi = t0 + (b + 1) * binW;
-    let last: number | null = null;
-    for (const ev of cs) {
-      if (ev.time < lo) continue;
-      if (ev.time >= hi) break;
-      last = ev.usedMib;
-    }
-    times.push((lo + hi) / 2 / 1000);
-    used.push(last);
-  }
-  return { data: [times, used], now, peak, limit };
-}
-
-function median(nums: number[]): number | undefined {
-  if (nums.length === 0) return undefined;
-  const s = [...nums].sort((a, b) => a - b);
-  const mid = Math.floor(s.length / 2);
-  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
-}
-
-function lastMemory(): MemoryBreakdown | undefined {
-  const evs = events();
-  for (let i = evs.length - 1; i >= 0; i--) {
-    const ev = evs[i];
-    if (ev.kind === "memory") return ev.breakdown;
-  }
-  return undefined;
-}
-
-type Issue = { ev: LogEvent; time: number; kind: LogEvent["kind"]; level: "error" | "warning" | "neutral"; summary: string };
-
-/** One-line summary of an event's content: the message for errors/warnings,
- *  the key numbers for everything else. */
-function summarize(ev: LogEvent): string {
-  switch (ev.kind) {
-    case "error":
-    case "warning":
-      return ev.message;
-    case "timing": {
-      const parts: string[] = [];
-      if (ev.genTps != null) parts.push(`${ev.genTps.toFixed(1)} decode t/s`);
-      if (ev.promptTps != null) parts.push(`${ev.promptTps.toFixed(0)} prefill t/s`);
-      if (ev.totalMs != null) parts.push(`${ev.totalMs.toFixed(0)} ms total`);
-      if (ev.draftAcceptance != null) parts.push(`draft ${(ev.draftAcceptance * 100).toFixed(0)}%`);
-      if (ev.tg != null) parts.push(`${ev.tg.toFixed(1)} t/s`);
-      if (ev.nTokens != null) parts.push(`${ev.nTokens} tok`);
-      return parts.join(" · ") || "timing";
-    }
-    case "checkpoint":
-      return `${ev.action} checkpoint${ev.index != null ? ` ${ev.index}/${ev.maxIndex ?? "?"}` : ""}` +
-        (ev.nTokens != null ? ` · ${ev.nTokens} tok` : "") +
-        (ev.sizeMib != null ? ` · ${ev.sizeMib} MiB` : "");
-    case "memory": {
-      const devices = ev.breakdown.rows.filter((r) => r.kind === "device").length;
-      return `memory breakdown · ${ev.breakdown.unit} · ${devices} device(s)`;
-    }
-    case "model":
-      return ev.action === "spawn"
-        ? `spawn ${ev.name ?? ""}${ev.portSpawn != null ? ` on :${ev.portSpawn}` : ""}`
-        : ev.action;
-    case "request":
-      return `slot ${ev.slotId ?? "?"} · task ${ev.taskId ?? "?"}` +
-        (ev.nCtxSlot != null ? ` · ctx ${ev.nCtxSlot}` : "") +
-        (ev.promptTokens != null ? ` · ${ev.promptTokens} prompt tok` : "");
-    case "cacheState":
-      return `${ev.prompts} prompts · ${ev.usedMib} MiB` +
-        (ev.limitMib != null ? ` / ${ev.limitMib} MiB limit` : "");
-    case "cacheEntry":
-      return `${ev.address} · ${ev.tokens} tok · ${ev.checkpoints} ckpt · ${ev.sizeMib} MiB`;
-    case "slotSelect":
-      return `slot ${ev.slotId ?? "?"} by ${ev.by}` +
-        (ev.fSimBest != null ? ` · sim ${ev.fSimBest.toFixed(3)}` : "") +
-        (ev.fKeep != null ? ` · keep ${ev.fKeep.toFixed(3)}` : "") +
-        (ev.nTokens != null ? ` · ${ev.nTokens} tok` : "");
-    case "fullReprocess":
-      return `slot ${ev.slotId ?? "?"} · task ${ev.taskId ?? "?"} · full re-process`;
-    case "requestDone":
-      return `stop processing${ev.nTokens != null ? ` · ${ev.nTokens} tok` : ""}` +
-        (ev.truncated ? " · truncated" : "");
-    case "startup":
-    case "shutdown":
-      return ev.detail;
-  }
-}
-
-function issues(): Issue[] {
-  const out: Issue[] = [];
-  for (const ev of state.events) {
-    out.push({
-      ev,
-      time: ev.time,
-      kind: ev.kind,
-      level: ev.kind === "error" ? "error" : ev.kind === "warning" ? "warning" : "neutral",
-      summary: summarize(ev),
-    });
-  }
-  return out;
-}
 
 // ---------------------------------------------------------------------------
 // Charts
@@ -699,108 +394,71 @@ const $ = (id: string) => document.getElementById(id) as HTMLElement;
 let errorFilter: "all" | LogEvent["kind"] = "all";
 
 function renderStatus() {
-  let genSum = 0, genN = 0;
-  let promptSum = 0, promptN = 0;
-  let draftSum = 0, draftN = 0;
-  let cacheCreated = 0;
-  let cacheRestored = 0;
-  let peakBreakdown: MemoryBreakdown | undefined;
-
-  for (const ev of events()) {
-    switch (ev.kind) {
-      case "memory":
-        // Use the breakdown with the highest total self (model loaded), not
-        // just the last one — a later breakdown may be from an unloaded state.
-        const total = ev.breakdown.rows.reduce((s, r) => s + r.self, 0);
-        if (!peakBreakdown || total > peakBreakdown.rows.reduce((s, r) => s + r.self, 0)) {
-          peakBreakdown = ev.breakdown;
-        }
-        break;
-      case "timing":
-        if (ev.genTps != null) { genSum += ev.genTps; genN++; }
-        if (ev.promptTps != null) { promptSum += ev.promptTps; promptN++; }
-        if (ev.draftAcceptance != null) { draftSum += ev.draftAcceptance; draftN++; }
-        break;
-      case "checkpoint":
-        if (ev.action === "created") cacheCreated++;
-        else cacheRestored++;
-        break;
-      default:
-        break;
-    }
+  const ov = state.overview;
+  const set = (id: string, v: string) => { $(id).textContent = v; };
+  if (!ov) {
+    for (const id of ["st-gen", "st-prompt", "st-draft", "st-cache-hit", "st-cache-miss", "st-mem"]) set(id, "—");
+    return;
   }
-  const genTps = genN > 0 ? genSum / genN : undefined;
-  const promptTps = promptN > 0 ? promptSum / promptN : undefined;
-  const draft = draftN > 0 ? draftSum / draftN : undefined;
+  const { genTps, promptTps, draft, cacheTotal, cacheHitRate, cacheMissRate, memUsedMib: memUsed } = ov.status;
 
-  const cacheTotal = cacheCreated + cacheRestored;
-  const cacheHitRate = cacheTotal > 0 ? (cacheRestored / cacheTotal) * 100 : 0;
-  const cacheMissRate = cacheTotal > 0 ? (cacheCreated / cacheTotal) * 100 : 0;
-
-  // Mem used comes from the peak breakdown (model loaded).
-  let memUsed = 0;
-  for (const row of peakBreakdown?.rows ?? []) {
-    // self = model + context + compute + anything else the device holds.
-    memUsed += row.self;
-  }
-
-  $("st-gen").textContent = genTps != null ? genTps.toFixed(1) : "—";
-  $("st-prompt").textContent = promptTps != null ? promptTps.toFixed(0) : "—";
-  $("st-draft").textContent = draft != null ? (draft * 100).toFixed(1) + "%" : "—";
-  $("st-cache-hit").textContent = cacheTotal > 0 ? cacheHitRate.toFixed(1) + "%" : "—";
-  $("st-cache-miss").textContent = cacheTotal > 0 ? cacheMissRate.toFixed(1) + "%" : "—";
-  $("st-mem").textContent = memUsed > 0 ? fmtBytes(memUsed * 1024 * 1024) : "—";
+  set("st-gen", genTps != null ? genTps.toFixed(1) : "—");
+  set("st-prompt", promptTps != null ? promptTps.toFixed(0) : "—");
+  set("st-draft", draft != null ? (draft * 100).toFixed(1) + "%" : "—");
+  set("st-cache-hit", cacheTotal > 0 ? cacheHitRate.toFixed(1) + "%" : "—");
+  set("st-cache-miss", cacheTotal > 0 ? cacheMissRate.toFixed(1) + "%" : "—");
+  set("st-mem", memUsed > 0 ? fmtBytes(memUsed * 1024 * 1024) : "—");
 }
 
+/** Everything drawn from the overview: tiles, charts, captions, memory, summaries. */
 function render() {
   dirty = false;
+  const ov = state.overview;
+  // Caption shown while there is nothing to draw yet.
+  const waiting = state.file == null ? "— no file loaded —" : "loading…";
 
   // Status card (performance page).
   renderStatus();
 
+  const empty: Series = [[0], [null], [null]];
+
   // Performance chart.
-  const perf = perfSeries();
-  if (charts[0]) charts[0].chart.setData(aligned(perf.data));
-  $("perf-meta").textContent = state.file == null ? "— no file loaded —" : `${fmtNum(perf.points)} points`;
+  if (charts[0]) charts[0].chart.setData(aligned(ov?.perf.data ?? empty));
+  $("perf-meta").textContent = ov ? `${fmtNum(ov.perf.points)} points` : waiting;
 
   // Cache chart.
-  const cache = cacheSeries();
-  if (charts[1]) charts[1].chart.setData(aligned(cache.data));
-  const hitRate = cache.created + cache.restored > 0 ? (cache.restored / (cache.created + cache.restored)) * 100 : 0;
-  $("cache-meta").textContent =
-    state.file == null
-      ? "— no file loaded —"
-      : `${fmtNum(cache.created)} created · ${fmtNum(cache.restored)} restored · hit rate ${hitRate.toFixed(1)}%`;
+  if (charts[1]) charts[1].chart.setData(aligned(ov?.cache.data ?? empty));
+  $("cache-meta").textContent = ov
+    ? `${fmtNum(ov.cache.created)} created · ${fmtNum(ov.cache.restored)} restored · hit rate ${ov.cache.hitRate.toFixed(1)}%`
+    : waiting;
 
   // Requests chart + meta.
-  const reqs = requestSeries();
-  if (charts[2]) charts[2].chart.setData(aligned(reqs.data));
-  const lcp = events().filter((e) => e.kind === "slotSelect" && e.by === "lcp").length;
-  const lru = events().filter((e) => e.kind === "slotSelect" && e.by === "lru").length;
-  const reuseTotal = lcp + lru;
-  const med = median(reqs.promptTokens);
-  $("requests-meta").textContent =
-    state.file == null
-      ? "— no file loaded —"
-      : `${fmtNum(reqs.total)} requests · median prompt ${med != null ? fmtNum(Math.round(med)) : "—"} tok` +
-        (reuseTotal > 0 ? ` · prefix reuse ${((lcp / reuseTotal) * 100).toFixed(1)}%` : "");
+  if (charts[2]) charts[2].chart.setData(aligned(ov?.requests.data ?? empty));
+  if (ov) {
+    const med = ov.requests.promptMedian;
+    const rate = ov.requests.prefixReuse.rate;
+    $("requests-meta").textContent =
+      `${fmtNum(ov.requests.total)} requests · median prompt ${med != null ? fmtNum(Math.round(med)) : "—"} tok` +
+      (rate != null ? ` · prefix reuse ${rate.toFixed(1)}%` : "");
+  } else {
+    $("requests-meta").textContent = waiting;
+  }
 
-  // Per-request table.
-  renderRequestTable();
+  // Request table caption + summary tiles (the rows are paged separately).
+  renderRequestMeta();
 
   // Prompt cache chart + meta.
-  const cs = cacheStateSeries();
-  if (charts[3]) charts[3].chart.setData(aligned(cs.data));
-  $("requests-cache-meta").textContent =
-    state.file == null
-      ? "— no file loaded —"
-      : cs.now != null
-        ? `now ${fmtNum(Math.round(cs.now))} MiB · peak ${cs.peak != null ? fmtNum(Math.round(cs.peak)) : "—"} MiB` +
-          (cs.limit != null ? ` · limit ${fmtNum(Math.round(cs.limit))} MiB` : "")
-        : "no cache state lines in this file";
+  if (charts[3]) charts[3].chart.setData(aligned(ov?.cacheState.data ?? [[0], [null]]));
+  const cs = ov?.cacheState;
+  $("requests-cache-meta").textContent = !cs
+    ? waiting
+    : cs.now != null
+      ? `now ${fmtNum(Math.round(cs.now))} MiB · peak ${cs.peak != null ? fmtNum(Math.round(cs.peak)) : "—"} MiB` +
+        (cs.limit != null ? ` · limit ${fmtNum(Math.round(cs.limit))} MiB` : "")
+      : "no cache state lines in this file";
 
   // Memory table.
-  const mem = lastMemory();
+  const mem = ov?.memory;
   const memBody = $("mem-body") as HTMLTableSectionElement;
   if (!mem) {
     memBody.innerHTML = `<tr><td colspan="6" class="empty">no fit_memory_breakdown in this file yet</td></tr>`;
@@ -808,7 +466,7 @@ function render() {
     memBody.innerHTML = mem.rows
       .map(
         (r) => `<tr>
-          <td>${r.kind === "device" ? r.name : r.name}</td>
+          <td>${r.name}</td>
           <td>${r.description ?? "—"}</td>
           <td class="num">${r.model.toLocaleString("en-US")}</td>
           <td class="num">${r.context.toLocaleString("en-US")}</td>
@@ -819,9 +477,6 @@ function render() {
       .join("");
     $("mem-meta").textContent = `unit: ${mem.unit} · ${mem.rows.filter((r) => r.kind === "device").length} devices + host`;
   }
-
-  // Errors / warnings.
-  renderIssues();
 
   // Logs summary strip.
   renderLogSummary();
@@ -862,70 +517,182 @@ const KIND_LABEL: Record<LogEvent["kind"], string> = {
 };
 
 // ---------------------------------------------------------------------------
-// Scroll loader: show the newest batch of entries, append older batches as the
-// user scrolls near the bottom, and end with a "start of log" marker. One
-// instance per container; call setData() whenever the data or filter changes to
-// reset back to the newest batch. Works for both the requests table (append rows
-// into the tbody, listen to the table's scroll) and the logs list (append into
-// the list itself).
+// Paged loader: shows the newest page of a list fetched from the monitor,
+// fetches the next older page when the user scrolls near the bottom, and ends
+// with a "start of log" marker once the monitor says nothing older remains.
+// On a live change it fetches only what is newer than the newest item shown
+// and puts it on top, keeping the user's scroll position. The page holds only
+// the rows on screen. One instance per container; reset() starts over from
+// the newest page (file, model or filter changed). Works for both the
+// requests table (rows go into the tbody, the table scrolls) and the logs
+// list (entries go into the list, which scrolls itself). Each item's HTML
+// carries data-k="<key>" so an updated item can replace its old copy.
 // ---------------------------------------------------------------------------
 
 const SCROLL_BATCH = 200;
 
-function makeScrollLoader(
-  scrollEl: HTMLElement,
-  appendEl: HTMLElement,
-  renderMarker: () => string,
-) {
-  let entries: unknown[] = [];
-  let renderBatch: (batch: unknown[]) => string = () => "";
-  let shown = 0;
+type Page<T> = { items: T[]; more: boolean };
+type Cursor = { before?: number; after?: number };
+
+function makePagedLoader<T>(opts: {
+  scrollEl: () => HTMLElement;
+  appendEl: () => HTMLElement;
+  /** HTML put after the oldest item when nothing older remains. */
+  marker: string;
+  /** HTML shown when the first page is empty. */
+  emptyHtml: () => string;
+  /** HTML shown when no file is loaded. */
+  noFileHtml: string;
+  /** The item's cursor value (request index or line number). */
+  key: (item: T) => number;
+  html: (item: T) => string;
+  fetchPage: (cursor: Cursor) => Promise<Page<T>>;
+  /** Cursor for live updates given the newest item shown (default: its key). */
+  afterCursor?: (newest: T) => number;
+}) {
+  let gen = 0; // bumped by reset(); answers for an older generation are dropped
   let attached = false;
+  let loaded = false; // the first page of this generation has arrived
+  let newest: T | null = null;
+  let oldestKey: number | null = null;
+  let more = false;
+  let loadingOlder = false;
+  let refreshing = false;
+  let refreshPending = false;
 
-  const nearBottom = () =>
-    scrollEl.scrollTop + scrollEl.clientHeight >= scrollEl.scrollHeight - 80;
+  const nearBottom = () => {
+    const el = opts.scrollEl();
+    // A hidden page has no height; don't page through the log behind it.
+    if (el.clientHeight === 0) return false;
+    return el.scrollTop + el.clientHeight >= el.scrollHeight - 80;
+  };
 
-  const appendNext = () => {
-    if (shown >= entries.length) return;
-    const end = Math.min(shown + SCROLL_BATCH, entries.length);
-    appendEl.insertAdjacentHTML("beforeend", renderBatch(entries.slice(shown, end)));
-    shown = end;
-    if (shown >= entries.length) {
-      appendEl.insertAdjacentHTML("beforeend", renderMarker());
+  const appendPage = (page: Page<T>) => {
+    const el = opts.appendEl();
+    if (page.items.length > 0) {
+      el.insertAdjacentHTML("beforeend", page.items.map(opts.html).join(""));
+      oldestKey = opts.key(page.items[page.items.length - 1]);
     }
+    more = page.more;
+    if (!more) el.insertAdjacentHTML("beforeend", opts.marker);
   };
 
-  // Keep appending while the container is still short and more entries remain,
-  // so a short first batch fills the viewport before waiting for a scroll.
-  const handleScroll = () => {
-    while (shown < entries.length && nearBottom()) appendNext();
+  const loadOlder = async () => {
+    if (loadingOlder || !more || oldestKey == null) return;
+    const g = gen;
+    loadingOlder = true;
+    let page: Page<T>;
+    try {
+      page = await opts.fetchPage({ before: oldestKey });
+    } catch (err) {
+      console.error(err);
+      if (g === gen) loadingOlder = false;
+      return;
+    }
+    if (g !== gen) return;
+    loadingOlder = false;
+    appendPage(page);
+    // Still near the bottom (a short page): keep going.
+    fill();
   };
 
-  const setData = (
-    nextEntries: unknown[],
-    nextRenderBatch: (batch: unknown[]) => string,
-  ) => {
-    entries = nextEntries;
-    renderBatch = nextRenderBatch;
+  /** Fetch older pages while the list is too short to scroll. */
+  const fill = () => {
+    if (loaded && more && !loadingOlder && nearBottom()) void loadOlder();
+  };
+
+  const reset = async () => {
+    const g = ++gen;
     if (!attached) {
-      scrollEl.addEventListener("scroll", handleScroll, { passive: true });
+      opts.scrollEl().addEventListener("scroll", fill, { passive: true });
       attached = true;
     }
-    shown = 0;
-    appendEl.innerHTML = "";
-    if (entries.length === 0) return;
-    appendNext();
-    handleScroll();
+    loaded = false;
+    newest = null;
+    oldestKey = null;
+    more = false;
+    loadingOlder = false;
+    refreshing = false;
+    refreshPending = false;
+    if (state.file == null) {
+      opts.appendEl().innerHTML = opts.noFileHtml;
+      return;
+    }
+    let page: Page<T>;
+    try {
+      page = await opts.fetchPage({});
+    } catch (err) {
+      console.error(err);
+      return;
+    }
+    if (g !== gen) return;
+    loaded = true;
+    const el = opts.appendEl();
+    el.innerHTML = "";
+    opts.scrollEl().scrollTop = 0;
+    if (page.items.length === 0) {
+      el.innerHTML = opts.emptyHtml();
+      return;
+    }
+    newest = page.items[0];
+    appendPage(page);
+    fill();
   };
 
-  return { setData };
+  /** Put items newer than the newest shown on top; replace ones already shown. */
+  const prepend = (items: T[]) => {
+    if (items.length === 0) return;
+    const el = opts.appendEl();
+    const sc = opts.scrollEl();
+    const prevTop = sc.scrollTop;
+    const prevHeight = sc.scrollHeight;
+    const fresh: T[] = [];
+    for (const it of items) {
+      const old = el.querySelector(`[data-k="${opts.key(it)}"]`);
+      if (old) old.outerHTML = opts.html(it);
+      else fresh.push(it);
+    }
+    if (fresh.length > 0) el.insertAdjacentHTML("afterbegin", fresh.map(opts.html).join(""));
+    newest = items[0];
+    // Someone reading further down keeps their place; at the top, the new
+    // rows simply appear.
+    if (prevTop > 0) sc.scrollTop = prevTop + (sc.scrollHeight - prevHeight);
+  };
+
+  /** New lines landed: fetch what is newer than the newest item shown. */
+  const refresh = async (): Promise<void> => {
+    if (!loaded) return; // the first page is still on its way and will include them
+    if (newest == null) return void reset(); // the list was empty: just load it
+    if (refreshing) {
+      refreshPending = true;
+      return;
+    }
+    const g = gen;
+    refreshing = true;
+    let page: Page<T>;
+    try {
+      page = await opts.fetchPage({ after: opts.afterCursor ? opts.afterCursor(newest) : opts.key(newest) });
+    } catch (err) {
+      console.error(err);
+      if (g === gen) refreshing = false;
+      return;
+    }
+    if (g !== gen) return;
+    refreshing = false;
+    // A full page may leave a gap below it: start over from the newest page.
+    if (page.items.length >= SCROLL_BATCH) return void reset();
+    prepend(page.items);
+    if (refreshPending) {
+      refreshPending = false;
+      void refresh();
+    }
+  };
+
+  return { reset, refresh, fill };
 }
 
-function renderIssues() {
-  const all = issues();
-  const filtered = errorFilter === "all" ? all : all.filter((i) => i.kind === errorFilter);
-
-  // Filter buttons (counts now live in the summary strip above).
+/** Mark the active filter button. */
+function renderFilterButtons() {
   for (const kind of ["all", ...KIND_ORDER] as const) {
     const btn = document.getElementById(`f-${kind}`);
     if (btn) {
@@ -933,106 +700,131 @@ function renderIssues() {
       btn.classList.toggle("active", errorFilter === kind);
     }
   }
+}
 
-  const list = $("issue-list");
-  if (filtered.length === 0) {
-    list.innerHTML = `<div class="empty">${state.file == null ? "no file loaded" : "nothing matches this filter"}</div>`;
-    return;
-  }
-  // Newest first: the newest entries lead, and scrolling down appends older
-  // batches until the whole filtered set is shown. The filter buttons and the
-  // summary strip above are computed over the full filtered set regardless of
-  // how many entries are visible.
-  const newestFirst = [...filtered].reverse();
-  const entryHtml = (i: Issue) => `<div class="issue ${i.level}">
+/** The newest table pages, for the current file, model and filter. */
+function loadTables() {
+  void loadRequestTable();
+  void loadIssues();
+}
+
+/** New lines landed: put newer rows on top of both lists. */
+function refreshTables() {
+  void reqLoader.refresh();
+  void issueLoader.refresh();
+}
+
+/** A page became visible: fetch older pages if its list is too short to scroll. */
+function fillTables() {
+  reqLoader.fill();
+  issueLoader.fill();
+}
+
+/** Fetch the newest page of the Logs list (current model and kind filter) and show it. */
+async function loadIssues() {
+  renderFilterButtons();
+  await issueLoader.reset();
+}
+
+// The Logs list (div#issue-list) is what scrolls (flex + overflow-y), so the
+// loader listens to it and puts entries into it directly. Entries are keyed by
+// their line number, newest first, as the monitor sends them.
+const issueLoader = makePagedLoader<LogEntry>({
+  scrollEl: () => $("issue-list"),
+  appendEl: () => $("issue-list"),
+  marker: `<div class="log-start">start of log</div>`,
+  emptyHtml: () => `<div class="empty">nothing matches this filter</div>`,
+  noFileHtml: `<div class="empty">no file loaded</div>`,
+  key: (e) => e.line,
+  html: (i) => `<div class="issue ${i.level}" data-k="${i.line}">
           <span class="issue-time">${fmtClock(i.time)}</span>
-          <span class="issue-cat kind-${i.kind}">${KIND_LABEL[i.kind]}</span>
+          <span class="issue-cat kind-${i.kind}">${KIND_LABEL[i.kind] ?? i.kind}</span>
           <span class="issue-msg">${escapeHtml(i.summary)}</span>
-        </div>`;
-  // Re-armed on every render (file load, live line, filter change), which
-  // resets the list back to the newest batch.
-  getIssueScroll().setData(newestFirst, (batch) =>
-    (batch as Issue[]).map(entryHtml).join(""),
-  );
-}
+        </div>`,
+  fetchPage: async (cursor) => {
+    const page = await apiView<{ more: boolean; entries: LogEntry[] }>("/api/events", {
+      kind: errorFilter,
+      limit: SCROLL_BATCH,
+      ...cursor,
+    });
+    return { items: page.entries, more: page.more };
+  },
+});
 
-// The list (div#issue-list) is what scrolls (flex + overflow-y), so the loader
-// listens to it and appends entries into it directly. Created lazily because
-// the $() helper is defined later in the module.
-let issueScroll: ReturnType<typeof makeScrollLoader> | null = null;
-function getIssueScroll() {
-  if (!issueScroll) {
-    const list = $("issue-list");
-    issueScroll = makeScrollLoader(list, list, () => `<div class="log-start">start of log</div>`);
-  }
-  return issueScroll;
-}
-
-// The table (table.req) is what scrolls (max-height + overflow-y), so the
-// loader listens to the table and appends rows into its tbody. Created lazily
-// because the $() helper is defined later in the module.
-let reqScroll: ReturnType<typeof makeScrollLoader> | null = null;
-function getReqScroll() {
-  if (!reqScroll) {
-    const body = $("req-body");
-    const table = body.closest("table") as HTMLElement;
-    reqScroll = makeScrollLoader(table, body, () => `<tr class="req-start"><td colspan="8">start of log</td></tr>`);
-  }
-  return reqScroll;
-}
-
-function renderRequestTable() {
-  const body = $("req-body") as HTMLTableSectionElement;
+/** The Requests table caption and summary tiles, from the overview. */
+function renderRequestMeta() {
   const meta = $("req-table-meta");
-  if (state.file == null) {
-    body.innerHTML = `<tr><td colspan="8" class="empty">no file loaded</td></tr>`;
+  const s = state.overview?.requestSummary;
+  if (!s || s.total === 0) {
     meta.textContent = "";
     renderRequestSummary(null);
     return;
   }
-  const rows = requestRows();
-  // The log's `time` is ms since the instance started, so the first request's
-  // time is the offset to subtract to show "elapsed since log start".
-  const t0 = rows.length > 0 ? rows[0].time : 0;
-  if (rows.length === 0) {
-    body.innerHTML = `<tr><td colspan="8" class="empty">no requests in this file</td></tr>`;
-    meta.textContent = "";
-    renderRequestSummary(null);
-    return;
-  }
-  const s = requestSummary(rows);
   meta.textContent = `${fmtNum(s.total)} requests · ${fmtNum(s.done)} completed` +
     (s.truncated > 0 ? ` · ${fmtNum(s.truncated)} truncated` : "");
   renderRequestSummary(s);
-
-  // Newest first: the newest requests lead, and scrolling down appends older
-  // batches until the whole set is shown. The summary above is computed over
-  // all rows regardless of how many are visible.
-  const cell = (v: string | number | null | undefined, cls = "") =>
-    v == null ? `<td class="num ${cls}">—</td>` : `<td class="num ${cls}">${v}</td>`;
-  const rowHtml = (r: RequestRow) => {
-    const prefill = r.prefillTps != null ? Math.round(r.prefillTps).toLocaleString("en-US") : null;
-    const gen = r.genTps != null ? r.genTps.toFixed(1) : null;
-    const total = r.totalMs != null ? Math.round(r.totalMs / 1000).toLocaleString("en-US") : null;
-    const draft = r.draftAcceptance != null ? (r.draftAcceptance * 100).toFixed(0) + "%" : null;
-    const status = r.truncated ? "truncated" : r.done ? "done" : "running";
-    return `<tr class="${status}">
-        <td class="num">${r.index}</td>
-        <td>${fmtClock(r.time - t0)}</td>
-        ${cell(r.promptTokens != null ? r.promptTokens.toLocaleString("en-US") : null)}
-        ${cell(prefill)}
-        ${cell(gen)}
-        ${cell(total)}
-        ${cell(draft)}
-        <td class="status ${status}">${status}</td>
-      </tr>`;
-  };
-  getReqScroll().setData([...rows].reverse(), (batch) =>
-    (batch as RequestRow[]).map(rowHtml).join(""),
-  );
 }
 
-function renderRequestSummary(s: ReturnType<typeof requestSummary> | null) {
+/** Fetch the newest page of the Requests table (current model) and show it. */
+async function loadRequestTable() {
+  reqT0 = null;
+  await reqLoader.reset();
+}
+
+// The log's `time` is ms since the instance started, so the first request's
+// time (from the overview, or else the oldest row of the first page) is the
+// offset to subtract to show "elapsed since log start". Fixed per load, so
+// rows added later line up with the ones already shown.
+let reqT0: number | null = null;
+
+const reqCell = (v: string | number | null | undefined, cls = "") =>
+  v == null ? `<td class="num ${cls}">—</td>` : `<td class="num ${cls}">${v}</td>`;
+
+function requestRowHtml(r: RequestRow): string {
+  const prefill = r.prefillTps != null ? Math.round(r.prefillTps).toLocaleString("en-US") : null;
+  const gen = r.genTps != null ? r.genTps.toFixed(1) : null;
+  const total = r.totalMs != null ? Math.round(r.totalMs / 1000).toLocaleString("en-US") : null;
+  const draft = r.draftAcceptance != null ? (r.draftAcceptance * 100).toFixed(0) + "%" : null;
+  const status = r.truncated ? "truncated" : r.done ? "done" : "running";
+  return `<tr class="${status}" data-k="${r.index}">
+        <td class="num">${r.index}</td>
+        <td>${fmtClock(r.time - (reqT0 ?? r.time))}</td>
+        ${reqCell(r.promptTokens != null ? r.promptTokens.toLocaleString("en-US") : null)}
+        ${reqCell(prefill)}
+        ${reqCell(gen)}
+        ${reqCell(total)}
+        ${reqCell(draft)}
+        <td class="status ${status}">${status}</td>
+      </tr>`;
+}
+
+// The table (table.req) is what scrolls (max-height + overflow-y), so the
+// loader listens to the table and puts rows into its tbody. Rows are keyed by
+// their request number, newest first, as the monitor sends them. Only the
+// newest request can still be open, so a live update asks again from just
+// below it while it runs, and its row is replaced with the final numbers.
+const reqLoader = makePagedLoader<RequestRow>({
+  scrollEl: () => $("req-body").closest("table") as HTMLElement,
+  appendEl: () => $("req-body"),
+  marker: `<tr class="req-start"><td colspan="8">start of log</td></tr>`,
+  emptyHtml: () => `<tr><td colspan="8" class="empty">no requests in this file</td></tr>`,
+  noFileHtml: `<tr><td colspan="8" class="empty">no file loaded</td></tr>`,
+  key: (r) => r.index,
+  html: requestRowHtml,
+  afterCursor: (r) => (r.done ? r.index : r.index - 1),
+  fetchPage: async (cursor) => {
+    const page = await apiView<{ more: boolean; rows: RequestRow[] }>("/api/requests", {
+      limit: SCROLL_BATCH,
+      ...cursor,
+    });
+    if (reqT0 == null && cursor.before == null && cursor.after == null && page.rows.length > 0) {
+      reqT0 = state.overview?.requests.firstTime ?? page.rows[page.rows.length - 1].time;
+    }
+    return { items: page.rows, more: page.more };
+  },
+});
+
+function renderRequestSummary(s: RequestSummary | null) {
   const set = (id: string, v: string) => { $(id).textContent = v; };
   if (!s) {
     for (const id of ["rs-total", "rs-prompt", "rs-prefill", "rs-gen", "rs-draft", "rs-totaltime", "rs-trunc"])
@@ -1041,7 +833,6 @@ function renderRequestSummary(s: ReturnType<typeof requestSummary> | null) {
     return;
   }
   set("rs-total", fmtNum(s.total));
-  const donePct = s.total > 0 ? Math.round((s.done / s.total) * 100) : 0;
   const parts = [`${fmtNum(s.done)} finished`];
   if (s.truncated > 0) parts.push(`${fmtNum(s.truncated)} truncated`);
   set("rs-total-sub", parts.join(" · "));
@@ -1055,37 +846,14 @@ function renderRequestSummary(s: ReturnType<typeof requestSummary> | null) {
 
 function renderLogSummary() {
   const set = (id: string, v: string) => { $(id).textContent = v; };
-  if (state.file == null) {
+  const ls = state.overview?.logSummary;
+  if (!ls) {
     for (const id of ["ls-errors", "ls-warnings", "ls-ooms", "ls-restarts", "ls-cache", "ls-total"])
       set(id, "—");
     $("ls-cache-sub").textContent = "restored / all checkpoints";
     return;
   }
-  const evs = events();
-
-  let errors = 0;
-  let warnings = 0;
-  let ooms = 0;
-  let restarts = 0;
-  let cacheCreated = 0;
-  let cacheRestored = 0;
-  let requests = 0;
-  for (const ev of evs) {
-    if (ev.kind === "error") {
-      errors++;
-      if (ev.category === "oom") ooms++;
-    } else if (ev.kind === "warning") {
-      warnings++;
-      if (ev.category === "oom") ooms++;
-    } else if (ev.kind === "model" && ev.action === "spawn") {
-      restarts++;
-    } else if (ev.kind === "checkpoint") {
-      if (ev.action === "created") cacheCreated++;
-      else cacheRestored++;
-    } else if (ev.kind === "request") {
-      requests++;
-    }
-  }
+  const { errors, warnings, ooms, restarts, cacheCreated, cacheRestored, total } = ls;
   const cacheTotal = cacheCreated + cacheRestored;
   set("ls-errors", fmtNum(errors));
   set("ls-warnings", fmtNum(warnings));
@@ -1095,7 +863,7 @@ function renderLogSummary() {
   $("ls-cache-sub").textContent = cacheTotal > 0
     ? `restored / ${fmtNum(cacheTotal)} checkpoints`
     : "restored / all checkpoints";
-  set("ls-total", fmtNum(evs.length));
+  set("ls-total", fmtNum(total));
 }
 
 function escapeHtml(s: string): string {
@@ -1683,23 +1451,17 @@ function fillLiveCard(card: HTMLElement, m: LiveModel) {
 async function init() {
   const modelSel = $("model-select") as HTMLSelectElement;
   modelSel.addEventListener("change", () => {
-    const key = modelSel.value;
-    if (!key) {
-      activePorts = null;
-    } else {
-      const model = distinctModels().find((m) => m.key === key);
-      activePorts = model ? new Set(model.ports) : null;
-    }
-    markDirty();
+    void selectModel(modelSel.value);
   });
 
   for (const kind of ["all", ...KIND_ORDER] as const) {
     const btn = document.getElementById(`f-${kind}`);
     btn?.addEventListener("click", () => {
       errorFilter = kind;
-      renderIssues();
+      void loadIssues();
     });
   }
+  renderFilterButtons();
 
   // Left nav: switch between Performance, Requests and Logs pages.
   const navItems = document.querySelectorAll<HTMLElement>(".nav-item");
@@ -1717,6 +1479,8 @@ async function init() {
       for (const [name, el] of Object.entries(pages)) el.hidden = name !== page;
       // Resize charts when the performance page becomes visible.
       if (page === "performance") resizeCharts();
+      // A list that was hidden had no height to scroll; fill it now.
+      if (page === "requests" || page === "logs") fillTables();
       // The Live page listens to the monitor's live stream only while it is
       // the visible page, so a hidden page costs nothing (and the monitor
       // stops polling the router once no page is listening).
@@ -1759,7 +1523,7 @@ async function init() {
 
   // Default to the most recent file (the API sorts by mtime desc).
   if (state.files.length > 0) {
-    loadFile(state.files[0].name);
+    void loadFile(state.files[0].name);
   }
 }
 

@@ -4,6 +4,24 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { liveDetailFrom, type LiveDetail, type LiveModel } from "../shared/live.js";
+import { parse, type LogEvent } from "../shared/parser.js";
+import {
+  cacheSeries,
+  cacheStateSeries,
+  distinctModels,
+  filterByPorts,
+  issueLevel,
+  lastMemory,
+  logSummary,
+  median,
+  perfSeries,
+  prefixReuse,
+  requestRows,
+  requestSeries,
+  requestSummary,
+  statusNumbers,
+  summarize,
+} from "../shared/views.js";
 
 // Log server for llama-monitoring.
 // Reads a live llama.cpp log file (--llama-log-file, default ./tmp), copies
@@ -14,6 +32,11 @@ import { liveDetailFrom, type LiveDetail, type LiveModel } from "../shared/live.
 //   GET /api/file?name=X&offset=N&limit=M  -> {offset, lines:[{type,time,level,msg}]}
 //       (name is a log base, offset a line number in the stitched log)
 //   GET /api/stream?name=X              -> SSE: pushes each newly appended line as it appears
+//       (&mode=notify: instead sends `changed` {line} at most once a second)
+//   GET /api/overview?name=X&model=K    -> status tiles, chart series, summaries, memory,
+//                                          model list and newest line, from the event index
+//   GET /api/requests?name=X&model=K&before=I&after=I&limit=N -> {more, rows} newest first
+//   GET /api/events?name=X&model=K&kind=k&before=L&after=L&limit=N -> {more, entries} newest first
 //   GET /api/raw?name=X                 -> the live file's bytes, unfiltered (current session only)
 //   GET /api/live/models                -> {models:[...]} proxied from the llama.cpp router's /v1/models
 //   GET /api/live/metrics?model=X       -> the router's /metrics for X, as raw Prometheus text
@@ -1378,6 +1401,125 @@ export function totalLinesInShards(dir: string, logBase: string): number {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Event index
+//
+// The monitor keeps one list of parsed events per log, so the views (charts,
+// totals, table pages) can be worked out here instead of in the browser.
+// Each event carries `line`: its 1-based number in the whole stitched log,
+// counted the same way as the stream endpoint and the rotation engine (every
+// newline counts, even a line that parses to nothing), so a line number from
+// a stream event and one from the index always refer to the same line.
+//
+// An index is built on first use by reading every shard, and caught up on
+// each later use by reading only the bytes after where it stopped. Only the
+// most recently used EVENT_INDEX_MAX logs are kept in memory.
+// ---------------------------------------------------------------------------
+
+export type IndexedEvent = LogEvent & { line: number };
+
+export type EventIndex = {
+  logBase: string;
+  /** Parsed events in log order (oldest first). */
+  events: IndexedEvent[];
+  /** Complete lines read so far: the stitched number of the newest line read. */
+  lines: number;
+  /** The shard where reading stopped, and how many of its bytes were read. */
+  shardName: string | null;
+  shardBytes: number;
+};
+
+const EVENT_INDEX_MAX = 3;
+/** Keyed by "<dir>\0<logBase>"; Map order is use order (oldest first). */
+const eventIndexes = new Map<string, EventIndex>();
+
+/**
+ * Read the complete lines of one shard from byte `start` to its current end,
+ * turning each into an event tagged with its stitched line number. Returns the
+ * byte offset just past the last complete line (an unfinished last line is
+ * left for the next catch-up).
+ */
+function indexShardFrom(filePath: string, start: number, idx: EventIndex): number {
+  let size: number;
+  try {
+    size = fs.statSync(filePath).size;
+  } catch {
+    return start;
+  }
+  if (size <= start) return start;
+  const fd = fs.openSync(filePath, "r");
+  const CHUNK = 4_000_000;
+  let abs = start; // bytes read from the file so far
+  let consumed = start; // bytes turned into lines so far
+  let tail = Buffer.alloc(0);
+  try {
+    while (abs < size) {
+      const want = Math.min(CHUNK, size - abs);
+      const chunk = Buffer.alloc(want);
+      const n = fs.readSync(fd, chunk, 0, want, abs);
+      if (n === 0) break;
+      abs += n;
+      const buf = tail.length ? Buffer.concat([tail, chunk.subarray(0, n)]) : chunk.subarray(0, n);
+      let pos = 0;
+      for (;;) {
+        const nl = buf.indexOf(10, pos);
+        if (nl === -1) break;
+        idx.lines++;
+        const obj = parseLine(buf.toString("utf8", pos, nl));
+        // Same path as the dashboard: re-serialise the line object and parse it.
+        const ev = obj ? parse(JSON.stringify(obj)) : null;
+        if (ev) idx.events.push(Object.assign(ev, { line: idx.lines }));
+        pos = nl + 1;
+      }
+      consumed += pos;
+      tail = buf.subarray(pos);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return consumed;
+}
+
+/** Read everything after where the index stopped, across shard boundaries. */
+function catchUpEventIndex(dir: string, idx: EventIndex): boolean {
+  const segs = listLogShards(dir, idx.logBase);
+  let from = 0;
+  if (idx.shardName !== null) {
+    from = segs.findIndex((s) => s.name === idx.shardName);
+    if (from === -1) return false; // the shard it stopped in is gone: rebuild
+  }
+  for (let i = from; i < segs.length; i++) {
+    const start = i === from && idx.shardName !== null ? idx.shardBytes : 0;
+    idx.shardBytes = indexShardFrom(path.join(dir, segs[i].name), start, idx);
+    idx.shardName = segs[i].name;
+  }
+  return true;
+}
+
+/**
+ * The event index of one log, built on first use and caught up to the
+ * newest complete line on every call. Returns null if the log has no shards.
+ */
+export function getEventIndex(dir: string, logBase: string): EventIndex | null {
+  const key = `${dir}\0${logBase}`;
+  let idx = eventIndexes.get(key);
+  if (idx === undefined) {
+    if (listLogShards(dir, logBase).length === 0) return null;
+  } else {
+    eventIndexes.delete(key); // re-inserted below as the most recently used
+  }
+  if (idx === undefined || !catchUpEventIndex(dir, idx)) {
+    idx = { logBase, events: [], lines: 0, shardName: null, shardBytes: 0 };
+    catchUpEventIndex(dir, idx);
+  }
+  eventIndexes.set(key, idx);
+  while (eventIndexes.size > EVENT_INDEX_MAX) {
+    const oldest = eventIndexes.keys().next().value as string;
+    eventIndexes.delete(oldest);
+  }
+  return idx;
+}
+
 /**
  * List the logs in SHARD_DIR, one entry per log base (not per shard):
  * {name = the log base, size = sum of its shards, mtime = its newest
@@ -1450,6 +1592,216 @@ function handleRaw(res: http.ServerResponse, url: URL) {
   }
 }
 
+/**
+ * GET /api/overview?name=<log>&model=<key> — everything the dashboard shows
+ * that is worked out over the whole log, computed here from the event index
+ * so the browser never holds the log itself: the status-tile numbers, the four
+ * chart series (each at most ~600 points), the chart captions' numbers, the
+ * first request's time (`requests.firstTime`), the request summary, the Logs page counts, the newest memory breakdown, the
+ * model list and the newest indexed line number (`line`, the same numbering
+ * as the stream). `model` is a key from `models`; missing or unknown means
+ * every model (the reply's `model` is then null). Other query parameters are
+ * ignored, so later options (a time window, say) can be added without
+ * breaking older pages.
+ */
+function handleOverview(res: http.ServerResponse, url: URL) {
+  const logBase = validLogBase(url.searchParams.get("name"));
+  if (!logBase) return sendError(res, 400, "missing or invalid name");
+  const idx = getEventIndex(SHARD_DIR, logBase);
+  if (idx === null) return sendError(res, 404, `no shards for log: ${logBase}`);
+
+  const models = distinctModels(idx.events);
+  const wanted = url.searchParams.get("model");
+  const group = wanted ? models.find((m) => m.key === wanted) : undefined;
+  const evs = filterByPorts(idx.events, group ? new Set(group.ports) : null);
+
+  const perf = perfSeries(evs);
+  const cache = cacheSeries(evs);
+  const reqs = requestSeries(evs);
+  const reuse = prefixReuse(evs);
+  const cacheState = cacheStateSeries(evs);
+  const rows = requestRows(evs);
+  const cacheTotal = cache.created + cache.restored;
+  const reuseTotal = reuse.lcp + reuse.lru;
+
+  sendJson(res, 200, {
+    name: logBase,
+    line: idx.lines,
+    model: group ? group.key : null,
+    models,
+    status: statusNumbers(evs),
+    perf: { data: perf.data, points: perf.points },
+    cache: {
+      data: cache.data,
+      created: cache.created,
+      restored: cache.restored,
+      hitRate: cacheTotal > 0 ? (cache.restored / cacheTotal) * 100 : 0,
+    },
+    requests: {
+      data: reqs.data,
+      total: reqs.total,
+      promptMedian: median(reqs.promptTokens) ?? null,
+      // Time (ms) of the first request row: the table shows times relative to it.
+      firstTime: rows.length > 0 ? rows[0].time : null,
+      prefixReuse: { lcp: reuse.lcp, lru: reuse.lru, rate: reuseTotal > 0 ? (reuse.lcp / reuseTotal) * 100 : null },
+    },
+    cacheState: {
+      data: cacheState.data,
+      now: cacheState.now ?? null,
+      peak: cacheState.peak ?? null,
+      limit: cacheState.limit ?? null,
+    },
+    requestSummary: requestSummary(rows),
+    logSummary: logSummary(evs),
+    memory: lastMemory(evs) ?? null,
+  });
+}
+
+/**
+ * GET /api/requests?name=<log>&model=<key>&before=<index>&after=<index>&limit=<n>
+ * — one page of the per-request table, newest first, worked out from the event
+ * index. Rows are numbered 1, 2, ... in file order (`index`), within the
+ * chosen model's lines. Without a cursor: the newest `limit` rows. `before`:
+ * the newest `limit` rows older than that index (scrolling down). `after`:
+ * every row newer than that index, up to `limit`, newest first (live
+ * updates). `more` is true when rows older than the last one returned remain.
+ * `newest` is the highest row index; the newest row may still be open
+ * (`done: false`), so a live page can ask again with after=<its index - 1> to
+ * pick up its final numbers. `limit` defaults to 200, at most 1000. Unknown
+ * query parameters are ignored.
+ */
+function handleRequests(res: http.ServerResponse, url: URL) {
+  const logBase = validLogBase(url.searchParams.get("name"));
+  if (!logBase) return sendError(res, 400, "missing or invalid name");
+  const idx = getEventIndex(SHARD_DIR, logBase);
+  if (idx === null) return sendError(res, 404, `no shards for log: ${logBase}`);
+
+  const cursor = (key: string): number | null | undefined => {
+    const raw = url.searchParams.get(key);
+    if (raw === null || raw === "") return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
+  };
+  const before = cursor("before");
+  const after = cursor("after");
+  if (before === undefined) return sendError(res, 400, "invalid before");
+  if (after === undefined) return sendError(res, 400, "invalid after");
+  const limitRaw = Number(url.searchParams.get("limit") ?? 200);
+  const limit = Math.max(1, Math.min(1000, Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 200));
+
+  const models = distinctModels(idx.events);
+  const wanted = url.searchParams.get("model");
+  const group = wanted ? models.find((m) => m.key === wanted) : undefined;
+  const rows = requestRows(filterByPorts(idx.events, group ? new Set(group.ports) : null));
+
+  // rows[i].index === i + 1, so an index maps straight to an array position.
+  let end = rows.length; // exclusive upper bound (array position)
+  let start: number;
+  if (after !== null) {
+    const lo = Math.min(after, rows.length);
+    end = Math.min(rows.length, before !== null ? Math.max(lo, before - 1) : rows.length);
+    start = Math.max(lo, end - limit);
+  } else {
+    if (before !== null) end = Math.max(0, Math.min(rows.length, before - 1));
+    start = Math.max(0, end - limit);
+  }
+  const page = rows.slice(start, end).reverse();
+
+  sendJson(res, 200, {
+    name: logBase,
+    line: idx.lines,
+    model: group ? group.key : null,
+    newest: rows.length,
+    more: start > 0,
+    rows: page,
+  });
+}
+
+/** Position of the first indexed event whose line is >= `line` (events are in line order). */
+function firstAtOrAfterLine(events: IndexedEvent[], line: number): number {
+  let lo = 0;
+  let hi = events.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (events[mid].line < line) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/**
+ * GET /api/events?name=<log>&model=<key>&kind=<kind|all>&before=<line>&after=<line>&limit=<n>
+ * — one page of the Logs list, newest first, from the event index. Each entry
+ * is {line, time, kind, level, summary}: `line` is its stitched line number
+ * (the same numbering as the stream), `time` is in milliseconds, `level` and
+ * `summary` are what the Logs page shows. `kind` keeps one event kind
+ * ("error", "timing", ...); missing or "all" keeps every kind. `model` keeps
+ * one model's lines; missing or unknown means every model. Without a cursor:
+ * the newest `limit` entries. `before`: the newest `limit` entries on lines
+ * before that one (scrolling down). `after`: the newest `limit` entries on
+ * lines after that one (live updates). `more` is true when matching entries
+ * older than the last one returned remain. `limit` defaults to 200, at most
+ * 1000. Unknown query parameters are ignored.
+ */
+function handleEvents(res: http.ServerResponse, url: URL) {
+  const logBase = validLogBase(url.searchParams.get("name"));
+  if (!logBase) return sendError(res, 400, "missing or invalid name");
+  const idx = getEventIndex(SHARD_DIR, logBase);
+  if (idx === null) return sendError(res, 404, `no shards for log: ${logBase}`);
+
+  const cursor = (key: string): number | null | undefined => {
+    const raw = url.searchParams.get(key);
+    if (raw === null || raw === "") return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
+  };
+  const before = cursor("before");
+  const after = cursor("after");
+  if (before === undefined) return sendError(res, 400, "invalid before");
+  if (after === undefined) return sendError(res, 400, "invalid after");
+  const limitRaw = Number(url.searchParams.get("limit") ?? 200);
+  const limit = Math.max(1, Math.min(1000, Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 200));
+
+  const kindRaw = url.searchParams.get("kind");
+  const kind = kindRaw && kindRaw !== "all" ? kindRaw : null;
+  const models = distinctModels(idx.events);
+  const wanted = url.searchParams.get("model");
+  const group = wanted ? models.find((m) => m.key === wanted) : undefined;
+  const ports = group ? new Set(group.ports) : null;
+  // Same rule as filterByPorts: with a model chosen, only that model's ports.
+  const matches = (ev: IndexedEvent) =>
+    (kind === null || ev.kind === kind) && (ports === null || (ev.port != null && ports.has(ev.port)));
+
+  const evs = idx.events;
+  // Walk from just below the upper bound towards older lines.
+  const hiPos = before !== null ? firstAtOrAfterLine(evs, before) : evs.length; // exclusive
+  const loPos = after !== null ? firstAtOrAfterLine(evs, after + 1) : 0; // inclusive
+  const entries: { line: number; time: number; kind: LogEvent["kind"]; level: string; summary: string }[] = [];
+  let i = hiPos - 1;
+  for (; i >= loPos && entries.length < limit; i--) {
+    const ev = evs[i];
+    if (!matches(ev)) continue;
+    entries.push({ line: ev.line, time: ev.time, kind: ev.kind, level: issueLevel(ev), summary: summarize(ev) });
+  }
+  // `more`: is there a matching entry anywhere older than where the walk stopped?
+  let more = false;
+  for (; i >= 0; i--) {
+    if (matches(evs[i])) {
+      more = true;
+      break;
+    }
+  }
+
+  sendJson(res, 200, {
+    name: logBase,
+    line: idx.lines,
+    model: group ? group.key : null,
+    kind: kind ?? "all",
+    more,
+    entries,
+  });
+}
+
 function handleFile(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
   // The UI names a log by its base (not a shard); the reader stitches the
   // log's shards together in sequence order, so one call can cross
@@ -1485,6 +1837,10 @@ function handleFile(req: http.IncomingMessage, res: http.ServerResponse, url: UR
  * shard written so far; it is never reset, so a rotation — or a client
  * reconnect — introduces no gap and no duplicate. fs.watch gives low latency;
  * a 1 s interval is a safety net so a missed watch event never loses a line.
+ *
+ * With ?mode=notify the stream sends no lines: it sends `event: changed` with
+ * {line: newest stitched line number} at most once per second when new lines
+ * have landed, so a page can refetch /api/overview and page with after=.
  */
 function handleStream(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
   const maybeBase = validLogBase(url.searchParams.get("name"));
@@ -1517,6 +1873,13 @@ function handleStream(req: http.IncomingMessage, res: http.ServerResponse, url: 
   // that number, so the live stream lines up with the history the UI already
   // rendered (which reads the same stitched log).
   let lineCount = engineTotalLines(logBase);
+  // ?mode=notify: instead of one `line` event per line, send `event: changed`
+  // {line: newest stitched line} at most once per second when new lines have
+  // landed, so a page can refetch its views. Any other mode value is ignored.
+  const notify = url.searchParams.get("mode") === "notify";
+  let pendingChange = false;
+  let lastChangedAt = 0;
+  let changedTimer: NodeJS.Timeout | null = null;
   let closed = false;
   let tick = 0;
   let watcher: fs.FSWatcher | null = null;
@@ -1567,9 +1930,14 @@ function handleStream(req: http.IncomingMessage, res: http.ServerResponse, url: 
       const lineEnd = buf.indexOf(10, pos);
       if (lineEnd === -1) break;
       lineCount++;
-      const parsed = parseLine(buf.toString("utf8", pos, lineEnd));
-      if (parsed) {
-        res.write(`event: line\ndata: ${JSON.stringify({ line: lineCount, ...parsed })}\n\n`);
+      if (notify) {
+        // Notify mode sends no lines; it only remembers that something landed.
+        pendingChange = true;
+      } else {
+        const parsed = parseLine(buf.toString("utf8", pos, lineEnd));
+        if (parsed) {
+          res.write(`event: line\ndata: ${JSON.stringify({ line: lineCount, ...parsed })}\n\n`);
+        }
       }
       pos = lineEnd + 1;
     }
@@ -1612,12 +1980,31 @@ function handleStream(req: http.IncomingMessage, res: http.ServerResponse, url: 
       attachWatcher();
     }
     emitNewLines();
+    if (notify) flushChanged();
+  }
+
+  // Notify mode: send one `changed` event if lines landed, at most once per
+  // second; a burst inside that second is folded into one later event.
+  function flushChanged() {
+    if (closed || !pendingChange || changedTimer) return;
+    const wait = lastChangedAt + 1000 - Date.now();
+    if (wait > 0) {
+      changedTimer = setTimeout(() => {
+        changedTimer = null;
+        flushChanged();
+      }, wait);
+      return;
+    }
+    pendingChange = false;
+    lastChangedAt = Date.now();
+    res.write(`event: changed\ndata: ${JSON.stringify({ line: lineCount })}\n\n`);
   }
 
   function close() {
     if (closed) return;
     closed = true;
     if (timer) clearInterval(timer);
+    if (changedTimer) clearTimeout(changedTimer);
     if (watcher) watcher.close();
     res.end();
   }
@@ -1646,6 +2033,12 @@ const server = http.createServer((req, res) => {
       return handleFile(req, res, url);
     case "/api/stream":
       return handleStream(req, res, url);
+    case "/api/overview":
+      return handleOverview(res, url);
+    case "/api/requests":
+      return handleRequests(res, url);
+    case "/api/events":
+      return handleEvents(res, url);
     case "/api/raw":
       return handleRaw(res, url);
     case "/api/live/models":

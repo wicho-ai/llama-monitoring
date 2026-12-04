@@ -8,7 +8,9 @@ A small Node.js server plus a browser dashboard that reads llama.cpp server logs
 
 - `backend/index.ts`: the server. It watches the live log, copies complete lines into capped shard files, serves the API and the built dashboard. Start-up options are listed by `npm start -- --help`.
   - It checks the live log file every second. While at least one browser is connected to `/api/live/stream`, it keeps one connection to the router's `/models/sse`, reads router metrics every `--live-interval-ms` (default 3000), and pushes `models`, `metrics`, `progress`, `removed` and `router` events over that stream. The Models page updates numbers and statuses in place instead of rebuilding, so open rows and lists stay open.
-- `shared/parser.ts`: turns one log line into one event (timing, request, cache, memory, error, ...). Used by the dashboard.
+  - It keeps a parsed event index per log in memory (the 3 most recently used logs, caught up on each request) and serves the dashboard's views from it: `/api/overview` (status tiles, charts, summaries, memory, model list), `/api/requests` and `/api/events` (one page of the Requests table or Logs list, newest first, with `before`/`after` cursors). The page holds only what it shows; it listens to `/api/stream?mode=notify` and refetches on `changed`.
+- `shared/parser.ts`: turns one log line into one event (timing, request, cache, memory, error, ...). Used by the server's event index.
+- `shared/views.ts`: the charts, totals and table rows worked out from a list of events. The server runs them for `/api/overview`, `/api/requests` and `/api/events`.
 - `frontend/`: the dashboard (`index.html`, `main.ts`, `style.css`), built by Vite into `dist/`.
 - `test/`: parser, stitch and stream tests. The parser test uses the small fixture in `test/fixtures/`.
 - `tmp/`: git-ignored local copies of old llama logs. Not live, not source.
@@ -16,7 +18,7 @@ A small Node.js server plus a browser dashboard that reads llama.cpp server logs
 ## Commands
 
 - `npm install` once.
-- `npm test`: all three test suites (the stream test starts a real server on port 3897).
+- `npm test`: all test suites (the stream and views-api tests start real servers).
 - `npm run typecheck`: type-check everything.
 - `npm run build`: build the dashboard into `dist/`.
 - `npm run dev`: server on 3800 plus Vite dashboard on 3801 with live reload.
